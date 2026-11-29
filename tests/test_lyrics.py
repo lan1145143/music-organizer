@@ -138,18 +138,21 @@ def test_ambiguous_lyrics_go_pending(tmp_path):
     assert any("待关联" in m for m in pending[0].messages)
 
 
-def test_second_language_version_goes_pending(tmp_path):
+def test_second_language_version_binds_as_additional(tmp_path):
+    """Phase 3b：带显式语言标记（.zh）的第二份 → 同曲追加绑定，标注语言。"""
     loose = make_loose_dir(tmp_path)
     (loose / "01 - Ado - 唱.lrc").write_bytes(LRC_ZH.encode("utf-8"))
     (loose / "01 - Ado - 唱.zh.lrc").write_bytes(
         "[ti:唱]\n[ar:Ado]\n[00:01.00]中文歌词\n".encode("gb18030"))
     outcome = scan(loose.parent)
     track = [u for u in outcome.units if u.is_track and u.title == "唱"][0]
-    assert len(lyrics_of(track)) == 1
+    lyrics = lyrics_of(track)
+    assert len(lyrics) == 2, "原版 + .zh 标记版都应绑定同一曲目"
+    langs = {a.get("lyrics_language", "") for a in lyrics}
+    assert "中文" in langs
     pending = [u for u in outcome.loose_attachments
                if u.status == UnitStatus.NEEDS_LINK.value]
-    assert len(pending) == 1
-    assert "语言版本" in pending[0].messages[0]
+    assert pending == [], "带显式标记不再是待关联"
 
 
 def test_cue_album_lyrics_suggestion_without_split(tmp_path):

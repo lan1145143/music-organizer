@@ -31,10 +31,7 @@ RESERVED_NAMES = {
     *(f"LPT{i}" for i in range(1, 10)),
 }
 
-TEMPLATE_LABELS = {
-    "A": "目录艺术家/专辑/",
-    "B": "目录艺术家/年份 - 专辑/",
-}
+# （模板 A/B 的 TEMPLATE_LABELS 已随两级目录规范冻结退役，Phase 2a 移除）
 
 UNKNOWN_ALBUM = "未分类专辑"
 UNKNOWN_ARTIST = "未知艺术家"
@@ -83,21 +80,33 @@ def display_artist(unit) -> str:
     return (unit.album_artist or unit.artist or "").strip()
 
 
-def album_dir_parts(unit, template: str = "A", artist_dir: str | None = None) -> list[str]:
-    """散曲/专辑的目标目录片段（相对目标根）。
+def album_layer_name(unit, format_suffix: str | None = None) -> str:
+    """两级目录规范的专辑层（AGENTS.md §3 冻结）：`年份 - 专辑名`。
 
-    整夹整理不使用该函数（整夹保留原目录名，只按艺术家归档）。
-    artist_dir：解析到的真实艺术家目录名（已有目录复用其原名；
-    未提供时按清洗规则生成）。
+    年份缺失时省略年份段（计划层给出轻提醒，不阻断）；format_suffix 为
+    同发行多格式共存时的格式标记（如 "[FLAC]"，由计划层判定注入）。
+    专辑名强制取自元数据（§3.15），缺失落"未分类专辑"。
     """
-    artist = sanitize_artist(display_artist(unit))
     album = sanitize_album((unit.album or "").strip() or UNKNOWN_ALBUM)
     year = (unit.year or "").strip()
-    if template == "B":
-        album_dir = f"{year} - {album}" if year else album
-    else:
-        album_dir = album
-    parts = [artist_dir or artist, sanitize_component(album_dir, UNKNOWN_ALBUM)]
+    name = f"{year} - {album}" if year else album
+    if format_suffix:
+        name = f"{name} {format_suffix.strip()}"
+    return sanitize_component(name, UNKNOWN_ALBUM)
+
+
+def album_dir_parts(unit, template: str | None = None,
+                    artist_dir: str | None = None,
+                    format_suffix: str | None = None) -> list[str]:
+    """散曲/专辑的目标目录片段（相对目标根，两级目录规范冻结版）。
+
+    规范：`艺术家/年份 - 专辑名/`（缺年份省略年份段）。
+    template 形参仅为兼容旧调用签名保留（A/B 模板已随目录规范冻结退役，
+    传什么都不再分叉）；artist_dir：解析到的真实艺术家目录名（已有目录
+    复用其原名，未提供时按清洗规则生成）。
+    """
+    artist = sanitize_artist(display_artist(unit))
+    parts = [artist_dir or artist, album_layer_name(unit, format_suffix)]
     total_discs = int(unit.total_discs or 1)
     if total_discs > 1:
         disc = int(unit.disc or 1)
@@ -105,17 +114,17 @@ def album_dir_parts(unit, template: str = "A", artist_dir: str | None = None) ->
     return parts
 
 
-def album_target_dir(target_root: str | Path, unit, template: str = "A",
-                     artist_dir: str | None = None) -> Path:
-    """整夹整理目标：目标根/目录艺术家/元数据专辑名。
+def album_target_dir(target_root: str | Path, unit, template: str | None = None,
+                     artist_dir: str | None = None,
+                     format_suffix: str | None = None) -> Path:
+    """整夹整理目标：目标根/目录艺术家/`年份 - 专辑名`。
 
-    专辑目录名**强制取自元数据**（CUE TITLE / 标签专辑，随扫描写入 unit.album），
-    不再沿用来源目录名（基于元数据动态重命名专辑目录方案）；元数据缺失时
-    落"未分类专辑"兜底目录，计划内同名自动改名 (2)(3)。
+    专辑层强制取自元数据（CUE TITLE / 标签专辑，§3.15），年份缺失省略；
+    format_suffix：同发行多格式共存时的格式标记（计划层注入）；
+    计划内同名自动改名 (2)(3)，绝不覆盖。
     """
     artist = artist_dir or sanitize_artist(display_artist(unit))
-    folder = (unit.album or "").strip() or UNKNOWN_ALBUM
-    return Path(target_root) / artist / sanitize_album(folder)
+    return Path(target_root) / artist / album_layer_name(unit, format_suffix)
 
 
 def track_filename(unit, digits: int = 2) -> str:
@@ -139,9 +148,11 @@ def track_filename(unit, digits: int = 2) -> str:
     return " - ".join(parts) + ext
 
 
-def track_target_path(target_root: str | Path, unit, template: str = "A", digits: int = 2,
-                      artist_dir: str | None = None) -> Path:
-    base = Path(target_root).joinpath(*album_dir_parts(unit, template, artist_dir))
+def track_target_path(target_root: str | Path, unit, template: str | None = None,
+                      digits: int = 2, artist_dir: str | None = None,
+                      format_suffix: str | None = None) -> Path:
+    base = Path(target_root).joinpath(
+        *album_dir_parts(unit, artist_dir=artist_dir, format_suffix=format_suffix))
     return base / track_filename(unit, digits)
 
 

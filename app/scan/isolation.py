@@ -25,7 +25,12 @@ from ..domain.models import Unit
 # ALAC 装在 .m4a 容器内，扩展名层无法区分，按容器归入有损侧（宁可少隔离）。
 LOSSLESS_SUFFIXES = {".flac", ".wav", ".aiff", ".aif", ".ape", ".wv"}
 
-_LOG_NAME = "isolation_log.txt"
+_ISOLATION_LOG_NAME = "isolation_log.txt"
+
+
+def isolation_log_path(log_dir: Path) -> Path:
+    """隔离日志的完整路径（工具数据目录 data/logs/ 下，绝不在音乐库内）。"""
+    return Path(log_dir) / _ISOLATION_LOG_NAME
 
 
 # ----------------------------------------------------------------------
@@ -201,10 +206,13 @@ def unique_isolation_name(dest_dir: Path, name: str, used: set[str]) -> str:
         index += 1
 
 
-def append_isolation_log(dest_dir: Path, moved_name: str, source_path: str,
+def append_isolation_log(log_path: Path, moved_name: str, source_path: str,
                          keep_path: str, when: datetime | None = None) -> bool:
-    """追加一条隔离记录到 isolation_log.txt（UTF-8，无则创建）。
+    """追加一条隔离记录到日志文件（UTF-8，无则创建，父目录自动创建）。
 
+    日志固定存放在**工具数据目录**（data/logs/isolation_log.txt）。
+    Phase 1 追加项：严禁写入用户音乐库（全局铁律：音乐库内不得出现
+    任何程序日志/配置/索引文件）。
     格式：[YYYY-MM-DD HH:MM:SS] 移入文件: "x" | 原路径: "y" | 保留版本: "z"
     写失败返回 False（只影响日志，不影响已完成的安全移动）。
     """
@@ -212,8 +220,9 @@ def append_isolation_log(dest_dir: Path, moved_name: str, source_path: str,
     line = (f'[{stamp}] 移入文件: "{moved_name}" | 原路径: "{source_path}"'
             f' | 保留版本: "{keep_path}"')
     try:
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        with open(dest_dir / _LOG_NAME, "a", encoding="utf-8") as fh:
+        log_path = Path(log_path)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "a", encoding="utf-8") as fh:
             fh.write(line + "\n")
         return True
     except OSError:

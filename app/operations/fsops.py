@@ -242,10 +242,29 @@ def move_file(src: Path, dst: Path, progress: ProgressCb | None = None,
     return _delete_sources([src], result, before_ok=True)
 
 
+def snapshot_tree(root: Path) -> dict[str, tuple[int, int]]:
+    """来源树快照（normcase 路径 → (size, mtime)），供跨盘删除前比对。
+
+    Phase 1 缺陷 #5：快照必须在**复制开始前**取得，否则复制期间出现的
+    新文件无法与"原本就存在"区分。"""
+    out: dict[str, tuple[int, int]] = {}
+    for path in tree_files(root):
+        try:
+            out[os.path.normcase(str(path))] = file_state(path)
+        except OSError:
+            continue
+    return out
+
+
 def move_tree(src: Path, dst: Path, progress: ProgressCb | None = None,
               cancel: CancelCb | None = None, verify: bool = True,
               expected: dict[str, tuple[int, int]] | None = None) -> TransferResult:
-    """移动目录：同盘 rename；跨盘先整组复制并校验，再删除来源。"""
+    """移动目录：同盘 rename；跨盘先整组复制并校验，再删除来源。
+
+    Phase 1 缺陷 #5：expected 未提供时在复制开始前自行快照（undo 等
+    调用方同样受保护）；删除前对来源做修改/新增/移除全量比对，存在任何
+    差异即停止删除，绝不误删复制开始后出现的新文件。
+    """
     dst.parent.mkdir(parents=True, exist_ok=True)
     if same_volume(src, dst):
         os.replace(src, dst)
@@ -255,6 +274,8 @@ def move_tree(src: Path, dst: Path, progress: ProgressCb | None = None,
             result.verified = False
             result.message = "移动后目标目录不存在"
         return result
+    if expected is None:
+        expected = snapshot_tree(src)
 
     result = copy_tree(src, dst, progress, cancel, verify)
     if not result.verified:
@@ -269,13 +290,21 @@ def move_tree(src: Path, dst: Path, progress: ProgressCb | None = None,
 
 
 def _changed_files(root: Path, expected: dict[str, tuple[int, int]] | None) -> list[str]:
+    """比对来源树与复制前快照，返回变化文件名（含 新增/已移除 标记）。
+
+    Phase 1 缺陷 #5：旧版只比对已有文件的修改——复制开始后新增的文件
+    不在快照里会被静默放过，随后在删除阶段被一并误删（评审样例已验证）。
+    """
     if not expected:
         return []
     changed: list[str] = []
+    seen: set[str] = set()
     for path in tree_files(root):
         key = os.path.normcase(str(path))
+        seen.add(key)
         record = expected.get(key)
         if record is None:
+            changed.append(f"{path.name}（新增）")
             continue
         try:
             size, mtime = file_state(path)
@@ -284,6 +313,9 @@ def _changed_files(root: Path, expected: dict[str, tuple[int, int]] | None) -> l
             continue
         if size != record[0] or mtime != record[1]:
             changed.append(path.name)
+    for key in expected:
+        if key not in seen:
+            changed.append(f"{Path(key).name}（已移除）")
     return changed
 
 

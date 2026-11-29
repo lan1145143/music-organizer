@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .constants import AUDIO_EXTS  # 统一口径（识别机制.md 弱点 #10 收口）
@@ -35,6 +35,15 @@ class AudioMeta:
     genre: str = ""
     error: str = ""
     read_ok: bool = False
+    # Phase 3a 元数据深度只读解析（原始值+规范值并存；绝不写回任何文件）
+    track_total: int | None = None   # 总曲数（TRCK "3/12" 等）
+    disc_total: int | None = None    # 总碟数（TPOS "1/2" 等）
+    original_date: str = ""          # 原始发行日期（原始串）
+    raw_date: str = ""               # 发行日期标签原始串（规范值见 year）
+    barcode: str = ""                # 条码（TXXX BARCODE 等）
+    catalog_number: str = ""         # 目录编号（TXXX CATALOGNUMBER 等）
+    mb_release_id: str = ""          # MusicBrainz 发行 ID（Phase 4 联网复用）
+    artists: list[str] = field(default_factory=list)  # 多艺人（TPE1/ARTIST 多值）
 
     @property
     def fields(self) -> dict[str, object]:
@@ -96,6 +105,17 @@ def _year_from(value) -> str:
     return ""
 
 
+def _split_total(value) -> tuple[int | None, int | None]:
+    """曲号/碟号 "3/12" → (3, 12)；"3" → (3, None)；空 → (None, None)。"""
+    text = _first(value)
+    if not text:
+        return None, None
+    parts = text.split("/")
+    first = _to_int(parts[0])
+    second = _to_int(parts[1]) if len(parts) > 1 else None
+    return first, second
+
+
 def read_audio(path: str | Path) -> AudioMeta:
     """读取单个音频文件；任何异常都转成可读原因。"""
     p = Path(path)
@@ -149,6 +169,13 @@ def _clean_tag_texts(meta: AudioMeta) -> None:
     meta.album = _clean_text(meta.album)
     meta.album_artist = _clean_text(meta.album_artist)
     meta.genre = _clean_text(meta.genre)
+    # Phase 3a 发行信息同样做文本清理
+    meta.original_date = _clean_text(meta.original_date)
+    meta.raw_date = _clean_text(meta.raw_date)
+    meta.barcode = _clean_text(meta.barcode)
+    meta.catalog_number = _clean_text(meta.catalog_number)
+    meta.mb_release_id = _clean_text(meta.mb_release_id)
+    meta.artists = [t for t in (_clean_text(a) for a in meta.artists) if t]
 
 
 def _fill_info(meta: AudioMeta, handle) -> None:
@@ -199,10 +226,51 @@ def _fill_id3(meta: AudioMeta, tags) -> None:
     meta.artist = get("TPE1")
     meta.album = get("TALB")
     meta.album_artist = get("TPE2")
-    meta.track = _to_int(get("TRCK"))
-    meta.disc = _to_int(get("TPOS"))
-    meta.year = _year_from(get("TDRC") or get("TYER") or get("TDOR"))
+    # Phase 3a：曲号/碟号带总数（"3/12"）；原始值+规范值并存
+    meta.track, meta.track_total = _split_total(get("TRCK"))
+    meta.disc, meta.disc_total = _split_total(get("TPOS"))
+    raw_date = get("TDRC") or get("TYER")
+    raw_original = get("TDOR") or get("TORY")
+    meta.year = _year_from(raw_date or raw_original)
+    meta.raw_date = raw_date
+    meta.original_date = raw_original
     meta.genre = get("TCON")
+    # 多艺人：TPE1 多值列表完整保留（不再折叠成单串）
+    tpe1 = tags.get("TPE1")
+    texts = getattr(tpe1, "text", None) if tpe1 is not None else None
+    if texts:
+        meta.artists = [t for t in (_clean_text(str(v)) for v in texts) if t]
+    # 发行标识：TXXX 描述帧（描述大小写/写法宽容）
+    try:
+        txxx_frames = tags.getall("TXXX")
+    except Exception:  # noqa: BLE001
+        txxx_frames = []
+    for frame in txxx_frames:
+        desc = str(getattr(frame, "desc", "")).strip().casefold()
+        text = _first(getattr(frame, "text", None))
+        if not text:
+            continue
+        if desc == "barcode":
+            meta.barcode = text
+        elif desc in ("catalognumber", "catalog number", "catalog#"):
+            meta.catalog_number = text
+        elif desc == "musicbrainz album id":
+            meta.mb_release_id = text
+
+
+def _decode_freeform(value) -> str:
+    """MP4 freeform 值解码（bytes 列表 → 文本）。"""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace").strip()
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            text = _decode_freeform(item)
+            if text:
+                return text
+        return ""
+    return str(value).strip()
 
 
 def _fill_mp4(meta: AudioMeta, tags) -> None:
@@ -216,10 +284,47 @@ def _fill_mp4(meta: AudioMeta, tags) -> None:
     meta.artist = get("\xa9ART")
     meta.album = get("\xa9alb")
     meta.album_artist = get("aART")
-    meta.track = _to_int(get("trkn"))
-    meta.disc = _to_int(get("disk"))
-    meta.year = _year_from(get("\xa9day"))
+    # Phase 3a：trkn/disk 元组自带总数 (track, total)
+    trkn = tags.get("trkn")
+    if trkn and isinstance(trkn[0], (list, tuple)):
+        meta.track = _to_int(trkn[0][0]) if len(trkn[0]) > 0 else None
+        meta.track_total = _to_int(trkn[0][1]) if len(trkn[0]) > 1 else None
+    else:
+        meta.track = _to_int(get("trkn"))
+    disk = tags.get("disk")
+    if disk and isinstance(disk[0], (list, tuple)):
+        meta.disc = _to_int(disk[0][0]) if len(disk[0]) > 0 else None
+        meta.disc_total = _to_int(disk[0][1]) if len(disk[0]) > 1 else None
+    else:
+        meta.disc = _to_int(get("disk"))
+    raw_day = get("\xa9day")
+    meta.year = _year_from(raw_day)
+    meta.raw_date = raw_day
     meta.genre = get("\xa9gen")
+    # 发行标识：iTunes freeform 原子（----:com.apple.iTunes:BARCODE 等）
+    try:
+        keys = list(tags.keys())
+    except Exception:  # noqa: BLE001
+        keys = []
+    for key in keys:
+        key_text = str(key)
+        if not key_text.startswith("----"):
+            continue
+        desc = key_text.rsplit(":", 1)[-1].strip().casefold()
+        if desc not in ("barcode", "catalognumber", "musicbrainz album id"):
+            continue
+        try:
+            value = _decode_freeform(tags.get(key))
+        except Exception:  # noqa: BLE001
+            continue
+        if not value:
+            continue
+        if desc == "barcode":
+            meta.barcode = value
+        elif desc == "catalognumber":
+            meta.catalog_number = value
+        else:
+            meta.mb_release_id = value
 
 
 _PROBES = {
@@ -232,6 +337,17 @@ _PROBES = {
     "disc": ("discnumber", "DISCNUMBER", "Disc", "WM/PartOfSet"),
     "year": ("date", "DATE", "Year", "YEAR", "WM/Year", "originaldate"),
     "genre": ("genre", "GENRE", "Genre", "WM/Genre"),
+    # Phase 3a 发行信息（Vorbis/FLAC/ASF 等映射式标签）
+    "track_total": ("totaltracks", "TOTALTRACKS", "TRACKTOTAL", "tracktotal",
+                    "WM/TrackTotal"),
+    "disc_total": ("totaldiscs", "TOTALDISCS", "DISCTOTAL", "discstotal"),
+    "original_date": ("originaldate", "ORIGINALDATE", "original release date",
+                      "WM/OriginalReleaseTime", "WM/OriginalReleaseYear"),
+    "barcode": ("barcode", "BARCODE", "WM/Barcode", "barcode/ean upc"),
+    "catalog_number": ("catalognumber", "CATALOGNUMBER", "catalog number",
+                       "WM/CatalogNo"),
+    "mb_release_id": ("musicbrainz_albumid", "MUSICBRAINZ_ALBUMID",
+                      "MusicBrainz Album Id"),
 }
 
 
@@ -256,13 +372,42 @@ def _fill_mapping(meta: AudioMeta, tags) -> None:
                 return value
         return ""
 
+    def fetch_list(candidates: tuple[str, ...]) -> list[str]:
+        """多值标签完整读取（Vorbis 注释同一键可重复出现）。"""
+        for cand in candidates:
+            real = lower.get(cand.casefold())
+            if real is None:
+                continue
+            try:
+                raw = tags[real]
+            except Exception:  # noqa: BLE001
+                continue
+            items = raw if isinstance(raw, (list, tuple)) else [raw]
+            out = [t for t in (_clean_text(str(v)) for v in items) if t]
+            if len(out) >= 2:
+                return out
+        return []
+
     meta.title = fetch(_PROBES["title"])
     meta.artist = fetch(_PROBES["artist"])
     meta.album = fetch(_PROBES["album"])
     meta.album_artist = fetch(_PROBES["album_artist"])
-    meta.track = _to_int(fetch(_PROBES["track"]))
-    meta.disc = _to_int(fetch(_PROBES["disc"]))
-    meta.year = _year_from(fetch(_PROBES["year"]))
+    # Phase 3a：曲号/碟号带总数（"3/12" 斜杠式优先，其次独立 TOTALTRACKS 键）、
+    # 原始值+规范值并存、发行标识、多艺人
+    meta.track, meta.track_total = _split_total(fetch(_PROBES["track"]))
+    if meta.track_total is None:
+        meta.track_total = _to_int(fetch(_PROBES["track_total"]))
+    meta.disc, meta.disc_total = _split_total(fetch(_PROBES["disc"]))
+    if meta.disc_total is None:
+        meta.disc_total = _to_int(fetch(_PROBES["disc_total"]))
+    raw_date = fetch(_PROBES["year"])
+    meta.year = _year_from(raw_date)
+    meta.raw_date = raw_date
+    meta.original_date = fetch(_PROBES["original_date"])
+    meta.barcode = fetch(_PROBES["barcode"])
+    meta.catalog_number = fetch(_PROBES["catalog_number"])
+    meta.mb_release_id = fetch(_PROBES["mb_release_id"])
+    meta.artists = fetch_list(_PROBES["artist"])
     meta.genre = fetch(_PROBES["genre"])
 
 

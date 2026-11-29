@@ -226,7 +226,8 @@ class LyricsInfo:
     def to_attachment(self, *, confidence: str = "high", note: str = "",
                       evidence: Iterable[str] = (), score: float = 0.0,
                       link_status: str = "auto", owner_hint: str = "",
-                      selected: bool = True) -> dict[str, Any]:
+                      selected: bool = True, language: str = "",
+                      variant: str = "") -> dict[str, Any]:
         """转成 Attachment 字典（可直接存进 Unit.attachments）。"""
         from ..domain.models import Attachment
         att = Attachment(
@@ -237,6 +238,7 @@ class LyricsInfo:
             lyrics_metadata=dict(self.metadata),
             match_confidence=confidence, match_evidence=list(evidence),
             match_score=float(score), link_status=link_status,
+            lyrics_language=language, lyrics_variant=variant,
         )
         return att.to_dict()
 
@@ -350,9 +352,66 @@ class LyricsBinding:
 
     info: LyricsInfo
     candidate: TrackCandidate | None = None   # 绑定到的曲目（None=未绑定）
-    level: int = 0                            # 命中的级别 1/2/3；0=未命中
+    level: int = 0                            # 命中的级别 1/2/3/4；0=未命中
     evidence: list[str] = field(default_factory=list)
     claimed_by: str = ""                      # 命中但曲目已被其它歌词占用时记录占用者
+    language: str = ""                        # Phase 3b：语言标记（中文/日语…）
+    variant: str = ""                         # Phase 3b：变体标记（伴奏）
+
+
+# ---------------------------------------------------------------------------
+# Phase 3b：歌词语言/变体显式标记解析
+# ---------------------------------------------------------------------------
+# 只有**显式**标记才允许作为同曲追加歌词自动绑定（无标记的第二份仍待关联）。
+_LANGUAGE_ALIASES: dict[str, str] = {
+    "中文": "中文", "简体": "中文", "簡體": "中文", "简中": "中文", "簡中": "中文",
+    "chinese": "中文", "zh": "中文", "cn": "中文", "chi": "中文",
+    "繁体": "中文", "繁體": "中文", "繁中": "中文", "zh-tw": "中文", "zh-hant": "中文",
+    "日语": "日语", "日語": "日语", "日文": "日语", "japanese": "日语",
+    "ja": "日语", "jp": "日语", "jpn": "日语",
+    "英语": "英文", "英文": "英文", "english": "英文", "en": "英文",
+    "eng": "英文",
+    "罗马音": "罗马音", "羅馬音": "罗马音", "romaji": "罗马音", "romanji": "罗马音",
+    "拼音": "拼音", "pinyin": "拼音", "罗马字": "罗马音",
+    "双语": "双语", "雙語": "双语", "bilingual": "双语", "中英": "双语",
+    "中日": "双语",
+}
+_VARIANT_ALIASES: dict[str, str] = {
+    "伴奏": "伴奏", "off vocal": "伴奏", "offvocal": "伴奏",
+    "instrumental": "伴奏", "karaoke": "伴奏", "カラオケ": "伴奏",
+    "纯音乐": "伴奏", "純音樂": "伴奏", "无人声": "伴奏",
+}
+# 标记可能出现的位置：尾部括号 / 尾部方括号 / 尾部 "- 标记" / 尾部 ".标记"
+_TAG_BRACKET_RE = re.compile(r"^\s*(?P<base>.+?)\s*[\(\（\[]\s*(?P<tag>[^\)\）\]]+?)\s*[\)\）\]]\s*$")
+_TAG_DASH_RE = re.compile(r"^\s*(?P<base>.+?)\s+[-–—]\s*(?P<tag>[^-–—]+?)\s*$")
+_TAG_DOT_RE = re.compile(r"^\s*(?P<base>.+?)\s*\.\s*(?P<tag>[A-Za-z]{2,12})\s*$")
+
+
+def _normalize_tag(tag: str) -> tuple[str, str]:
+    """标记文本 → (语言, 变体)。无法识别 → ("", "")。"""
+    key = tag.strip().casefold()
+    key_plain = re.sub(r"\s+", " ", key)
+    if key_plain in _LANGUAGE_ALIASES:
+        return _LANGUAGE_ALIASES[key_plain], ""
+    if key_plain in _VARIANT_ALIASES:
+        return "", _VARIANT_ALIASES[key_plain]
+    return "", ""
+
+
+def split_language_tag(stem: str) -> tuple[str, str, str]:
+    """把文件名主干拆成 (基础名, 语言, 变体)。
+
+    仅识别**显式**标记；未识别的括号/后缀原样保留（如 ``歌名 (1)`` 不拆），
+    确保“无标记不加绑定”的红线不被绕过。
+    """
+    for pattern in (_TAG_BRACKET_RE, _TAG_DOT_RE, _TAG_DASH_RE):
+        match = pattern.match(stem)
+        if not match:
+            continue
+        language, variant = _normalize_tag(match.group("tag"))
+        if language or variant:
+            return match.group("base").strip(), language, variant
+    return stem, "", ""
 
 
 def _same_dir(a: str, b: str) -> bool:
@@ -369,11 +428,14 @@ def match_lyrics_in_dir(lrc_infos: list[LyricsInfo],
       2. 去曲号前缀同名匹配：剥离前缀曲号后完全一致；
       3. 同目录唯一标题匹配：``[ti:歌名]`` 与某音频 title 归一化后一致，
          且同目录没有第二首同名歌曲。
-    每个曲目只被绑定一次；后续命中同一曲目的歌词标记 claimed_by
-    （可能是另一语言版本，转待关联）。禁止跨目录乱连——候选由调用方
-    限定在同目录（实体曲目或同目录整轨 CUE 虚拟曲目）。
+    每个曲目默认只绑一份；**Phase 3b** 起，带**显式语言/变体标记**的歌词
+    （如 ``歌名 (中文).lrc``、``歌名 - 伴奏.lrc``）在剥离标记后基础名仍唯一
+    命中同一曲目时，作为该曲的追加歌词自动绑定（多语种/伴奏版本）；
+    无标记的第二份仍标记 claimed_by 转待关联（“拿不准留待关联”不变）。
+    禁止跨目录乱连——候选由调用方限定在同目录（实体曲目或同目录整轨 CUE
+    虚拟曲目）。
     """
-    claimed: dict[str, str] = {}   # candidate.key -> 占用的歌词文件名
+    claimed: dict[str, list[str]] = {}   # candidate.key -> 已占用的歌词文件名
     results: list[LyricsBinding] = []
 
     titles_index: dict[str, list[TrackCandidate]] = {}
@@ -382,12 +444,20 @@ def match_lyrics_in_dir(lrc_infos: list[LyricsInfo],
         if title:
             titles_index.setdefault(title, []).append(cand)
 
-    for info in lrc_infos:
+    # 未带标记的先处理：保证主歌词稳定占用绑定，语言/变体版作为追加
+    ordered = sorted(lrc_infos, key=lambda i: (
+        1 if any(split_language_tag(Path(i.path).stem)[1:]) else 0,
+        os.path.normcase(i.path)))
+
+    for info in ordered:
         binding = LyricsBinding(info=info)
         if info.ok:
-            stem_cf = Path(info.path).stem.casefold()
-            clean_cf = strip_track_prefix(Path(info.path).stem).casefold()
-            lrc_dir = str(Path(info.path).parent)
+            full_stem = Path(info.path).stem
+            base_stem, language, variant = split_language_tag(full_stem)
+            binding.language = language
+            binding.variant = variant
+            stem_cf = full_stem.casefold()
+            clean_cf = strip_track_prefix(full_stem).casefold()
             target: TrackCandidate | None = None
             level = 0
             evidence: list[str] = []
@@ -412,12 +482,34 @@ def match_lyrics_in_dir(lrc_infos: list[LyricsInfo],
                     if len(hits) == 1:
                         target, level = hits[0], 3
                         evidence = [f"LRC 标题与曲名一致（{lrc_ti}）"]
+            # 4 级（Phase 3b）：剥离语言/变体标记后，基础名唯一命中同一曲目
+            if target is None and base_stem and (language or variant):
+                base_cf = base_stem.casefold()
+                hits = [c for c in candidates if c.stem.casefold() == base_cf]
+                if not hits:
+                    clean_base = strip_track_prefix(base_stem).casefold()
+                    if clean_base:
+                        hits = [c for c in candidates
+                                if strip_track_prefix(c.stem).casefold() == clean_base]
+                if len(hits) == 1:
+                    target, level = hits[0], 4
+            if target is not None and (language or variant):
+                mark = "、".join(x for x in (language, variant) if x)
+                evidence = list(evidence) + [f"带显式{mark}标记"]
             if target is not None:
-                owner = claimed.get(target.key)
-                if owner is not None:
-                    binding.claimed_by = owner
+                owners = claimed.get(target.key)
+                if owners:
+                    if language or variant:
+                        # Phase 3b：显式标记 → 同曲追加歌词（多语种/伴奏版本）
+                        members = "、".join(owners)
+                        binding.candidate = target
+                        binding.level = level
+                        binding.evidence = list(evidence) + [
+                            f"同曲已有关联歌词（{members}），按显式标记作为追加版本"]
+                    else:
+                        binding.claimed_by = owners[0]
                 else:
-                    claimed[target.key] = Path(info.path).name
+                    claimed.setdefault(target.key, []).append(Path(info.path).name)
                     binding.candidate = target
                     binding.level = level
                     binding.evidence = evidence

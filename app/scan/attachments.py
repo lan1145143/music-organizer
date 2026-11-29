@@ -59,6 +59,40 @@ def is_attachment_candidate(path: str | Path) -> bool:
     return True
 
 
+# 封面角色启发式（Phase 3b：只读标注，role 枚举不变，不参与任何移动决策）。
+# 顺序有讲究：disc/obi/back 先于 front 判定（"back cover" 归封底）；
+# 关键词按子串匹配文件名主干与父目录名，全部 casefold。
+COVER_ROLES = {
+    "front": "主封面", "back": "封底", "inner": "内页",
+    "disc": "碟面", "obi": "侧标",
+}
+_COVER_ROLE_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("disc", ("disc", "cd", "label", "レーベル", "碟面", "光盘")),
+    ("obi", ("obi", "侧标", "側標", "帯", "帶")),
+    ("back", ("back", "封底", "裏", "背面")),
+    ("inner", ("inner", "booklet", "inlay", "内页", "內頁", "小冊", "小册", "歌詞カード")),
+    ("front", ("front", "cover", "封面", "表紙", "表纸", "package")),
+)
+
+
+def cover_role(path: str | Path) -> str:
+    """图片的封面角色（front/back/inner/disc/obi；无法判定 → ""）。
+
+    纯启发式只读标注：识别封面/封底/内页/碟面/侧标，供界面区分展示；
+    不改变附件 role、不改变封面选用与移动逻辑。
+    """
+    p = Path(path)
+    if p.suffix.lower() not in IMAGE_EXTS:
+        return ""
+    stem = p.stem.casefold()
+    parent = p.parent.name.casefold()
+    for role, hints in _COVER_ROLE_HINTS:
+        for hint in hints:
+            if hint in stem or hint in parent:
+                return role
+    return ""
+
+
 def iter_files(directory: str | Path, recursive: bool = True) -> list[str]:
     """列出目录下文件。recursive=False 时只看当前层（旧版形参未生效、
     恒递归子树，把嵌套子目录文件当附件关联——识别机制.md 弱点 #7）。"""
@@ -99,7 +133,8 @@ def album_attachments(boundary: str | Path) -> list[Attachment]:
             note = "位于专辑目录内，随整夹原样保留"
         result.append(Attachment(path=path, role=role, selected=True,
                                  confidence="high", note=note, owner_hint="专辑目录",
-                                 is_lyrics=role == "lyrics"))
+                                 is_lyrics=role == "lyrics",
+                                 cover_role=cover_role(path)))
     return result
 
 
@@ -131,7 +166,8 @@ def suggest_for_tracks(track_paths: list[str], directory: str | Path) -> tuple[l
             continue
         if role == "cover":
             confirmed.append(Attachment(path=path, role="cover", selected=True, confidence="medium",
-                                        note="同目录封面，可作为该专辑封面", owner_hint="目录封面"))
+                                        note="同目录封面，可作为该专辑封面", owner_hint="目录封面",
+                                        cover_role=cover_role(path)))
             continue
         unassociated.append(Attachment(path=path, role=role, selected=False, confidence="none",
                                        note="未能确定归属，需手动关联", owner_hint=""))

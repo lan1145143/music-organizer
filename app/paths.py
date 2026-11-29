@@ -63,6 +63,7 @@ class DataPaths:
         self.state_file = self.root / "state.json"
         self.state_backup = self.root / "state.bak.json"
         self.artist_map_file = self.root / "artist_map.json"
+        self.online_cache_file = self.root / "online_cache.sqlite3"
         self.history_dir = self.root / "history"
         self.workspace_dir = self.root / "workspaces"
         self.log_dir = self.root / "logs"

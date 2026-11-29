@@ -30,8 +30,10 @@ def _track(**kwargs):
 
 
 def test_template_a():
+    """Phase 2a：目录模板 A/B 已退役——传什么都不分叉，统一冻结规范。"""
     unit = _track()
-    assert naming.album_dir_parts(unit, "A") == ["专辑歌手", "专辑"]
+    assert naming.album_dir_parts(unit, "A") == ["专辑歌手", "2024 - 专辑"]
+    assert naming.album_dir_parts(unit) == ["专辑歌手", "2024 - 专辑"]
     assert naming.track_filename(unit, 2) == "03 - 歌手 - 曲名.flac"
 
 
@@ -47,12 +49,12 @@ def test_template_b_without_year_omits_year():
 
 def test_missing_album_uses_placeholder():
     unit = _track(album="")
-    assert naming.album_dir_parts(unit, "A")[1] == "未分类专辑"
+    assert naming.album_dir_parts(unit)[1] == "2024 - 未分类专辑"
 
 
 def test_artist_falls_back_to_track_artist():
     unit = _track(album_artist="")
-    assert naming.album_dir_parts(unit, "A")[0] == "歌手"
+    assert naming.album_dir_parts(unit)[0] == "歌手"
 
 
 def test_missing_track_number_omits_number():
@@ -62,7 +64,7 @@ def test_missing_track_number_omits_number():
 
 def test_multidisc_adds_cd_dir():
     unit = _track(total_discs=2, disc=2)
-    assert naming.album_dir_parts(unit, "A") == ["专辑歌手", "专辑", "CD2"]
+    assert naming.album_dir_parts(unit) == ["专辑歌手", "2024 - 专辑", "CD2"]
 
 
 def test_track_digits_padded():

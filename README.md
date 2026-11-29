@@ -8,7 +8,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue.svg" alt="License: GPL-3.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6?logo=windows11&logoColor=white" alt="Platform">
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python">
-  <img src="https://img.shields.io/badge/tests-253%20passed-brightgreen" alt="Tests">
+  <img src="https://img.shields.io/badge/tests-372%20passed-brightgreen" alt="Tests">
   <a href="../../releases"><img src="https://img.shields.io/github/v/release/lan1145143/music-organizer?include_prereleases" alt="Release"></a>
   <a href="../../releases"><img src="https://img.shields.io/github/downloads/lan1145143/music-organizer/total" alt="Downloads"></a>
 </p>
@@ -38,10 +38,15 @@
 
 ## ✨ 功能特性
 
-- **整夹原样** —— 完整抓轨专辑（CUE/整轨/多碟）只按 `艺术家/原目录名/` 归位，内部字节与层级不动
-- **散曲重命名** —— 元数据直读（标题/艺术家/专辑/年份），模板 A/B 可选，音轨号补零位数可调
-- **附件随行** —— 封面、扫描图、CUE、抓轨日志、外置歌词自动识别并随整夹移动；支持手动关联、歌词预览
-- **查重隔离** —— 内容哈希 + 音频指纹双口径检测；重复副本**非破坏性隔离**到 `a重复歌曲` 目录（排序置顶、显眼待核查），绝不直接删除
+- **整夹原样** —— 完整抓轨专辑（CUE/整轨/多碟）按 `艺术家/年份 - 专辑名/` 归位
+  （专辑层取自元数据与标签年份，缺失落"未分类专辑"/省略年份；来源目录名不同时
+  预览明示"专辑目录重命名"），内部文件名、层级与字节不动
+- **散曲重命名** —— 元数据直读（标题/艺术家/专辑/年份），按统一两级目录规范
+  `歌手/年份 - 专辑名/` 归位（缺年份省略），音轨号补零位数可调
+- **附件随行** —— 封面（主封面/封底/内页/碟面/侧标角色标注）、扫描图、CUE、抓轨日志、
+  外置歌词自动识别并随整夹移动；多语种歌词（中文/日语/罗马音/伴奏等显式标记版）
+  可同时关联同一首歌；支持手动关联、歌词预览
+- **查重隔离** —— 字节级内容哈希（SHA-256）检测；重复副本**非破坏性隔离**到 `a重复歌曲` 目录（排序置顶、显眼待核查），绝不直接删除；隔离日志存放在工具数据目录，不写入音乐库
 - **压缩包归档** —— 原包整档（不解压、不改名、零外部依赖），分卷整组处理
 - **可撤销** —— 每次执行写 journal + manifest，支持任意次历史撤销，撤销前先校验现场
 - **跨盘安全** —— 先整组复制并校验 SHA-256，通过后才删除来源；中断可核对状态续行
@@ -75,7 +80,7 @@ pip install -r requirements-dev.txt
 ### 测试
 
 ```powershell
-pytest tests -q             # 253 项单元测试
+pytest tests -q             # 372 项单元测试
 ```
 
 > [!NOTE]

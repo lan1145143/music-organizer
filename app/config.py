@@ -26,7 +26,10 @@ class BackgroundConfig:
 class Settings:
     target_dir: str = ""
     mode: str = "move"                  # move | copy
-    template: str = "A"                 # A | B
+    # template（A/B 目录模板）已随两级目录规范冻结退役（AGENTS.md §3）：
+    # `艺术家/年份 - 专辑名/` 为唯一规范。字段仅为兼容旧 settings.json 保留，
+    # 不再被任何代码消费（Phase 2a）。
+    template: str = "A"
     theme: str = "light"                # light | dark | paper
     accent: str = DEFAULT_ACCENT
     background: BackgroundConfig = field(default_factory=BackgroundConfig)
@@ -34,6 +37,10 @@ class Settings:
     splitter_sizes: list[int] = field(default_factory=lambda: [260, 720, 360])
     track_digits: int = 2
     verify_hash: bool = True            # 跨盘移动/复制校验哈希
+    # Phase 4B 联网识别（默认关；代理留空直连；一键离线运行中掐断全部请求）
+    online_enabled: bool = False
+    online_proxy: str = ""
+    online_offline: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Settings":

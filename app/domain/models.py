@@ -144,6 +144,10 @@ class Attachment:
     match_score: float = 0.0
     link_status: str = ""         # auto | manual | pending
     lyrics_candidates: list = field(default_factory=list)   # 待关联时的候选曲目
+    # Phase 3b 只读标注（不改 role 枚举、不参与移动决策）
+    lyrics_language: str = ""     # 歌词语言（中文/日语/英文/罗马音/拼音/双语…）
+    lyrics_variant: str = ""      # 歌词变体（伴奏…）
+    cover_role: str = ""          # front | back | inner | disc | obi | ""
 
     ROLE_LABELS = {"cover": "主封面", "scans": "扫描图", "log": "抓轨日志",
                    "cue": "CUE", "info": "说明/校验文件", "lyrics": "外置歌词",
@@ -198,6 +202,33 @@ class Unit:
     boundary_confirmed: bool = False
     auto_boundary: bool = False   # 扫描时自动采用的推荐边界（用户可改选/取消）
     mode_hint: str = "album"       # album | tracks
+
+    # Phase 2b 状态拆解（搬运边界=上方既有字段；作品归属随 ACGN/合辑留 Phase 4）：
+    # 发行身份——同名发行（艺术家+年份+专辑名相同、内容不同）证据不足保持待定，
+    # 分别保存绝不合并，仅提醒不阻断（重扫全量重算）
+    edition_state: str = ""        # ""=身份唯一 | "pending"=同名发行待定
+    # 完整程度——缺曲是常态，只提醒绝不拦截、绝不拆散（仅整夹；散曲恒空）
+    completeness: str = ""         # "" | "complete" | "partial"
+    # Phase 2c 复核门禁（仅证据冲突类，用户裁决的定向红线修订）：
+    # gate 由扫描/服务层重算（edition_pending | boundary_conflict）；
+    # gate_resolved 是用户"确认保留"决议，跨重扫保留
+    gate: str = ""                 # "" | "edition_pending" | "boundary_conflict"
+    gate_resolved: bool = False
+    # Phase 3a 元数据深度只读解析（发行信息；只读事实，不参与命名/编辑）：
+    # 散曲直读；整夹取组内唯一一致，不一致留空 + evidence 提示
+    track_total: int | None = None
+    disc_total: int | None = None
+    barcode: str = ""
+    catalog_number: str = ""
+    mb_release_id: str = ""
+    original_date: str = ""
+    artists: list[str] = field(default_factory=list)
+
+    # Phase 4B 联网补证（只读证据容器，绝不写回音频标签、不参与移动决策）：
+    # {"mb": {mbid/title/date/barcode/catalog_number/label/artist/coverage}|None,
+    #  "bg": {subject_id/name/name_cn/date/label/catalog_number/works}|None,
+    #  "fetched_at": iso}
+    online_evidence: dict = field(default_factory=dict)
 
     # 整理用专辑艺术家推断（仅目录归属建议；确认值存 album_artist/origins）
     artist_suggestion: str = ""

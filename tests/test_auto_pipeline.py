@@ -296,8 +296,8 @@ def test_zero_touch_full_pipeline(tmp_path):
     run = svc.execute_plan(plan)
     assert run.success == len([i for i in plan.items if i.selected])
     target = tmp_path / "target"
-    # 散曲按识别专辑归位（含无标签兜底）
-    assert (target / "Ado" / "狂言" / "01 - Ado - 唱.wav").is_file()
+    # 散曲按识别专辑归位（两级目录规范：有年份带年份，缺年份省略）
+    assert (target / "Ado" / "2022 - 狂言" / "01 - Ado - 唱.wav").is_file()
     assert (target / "YOASOBI" / "THE BOOK" / "01 - YOASOBI - 夜に駆ける.wav").is_file()
     # 压缩包随同目录音频（YOASOBI 专辑目录）
     assert (target / "YOASOBI" / "THE BOOK" / "资料包.zip").is_file()

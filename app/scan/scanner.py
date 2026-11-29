@@ -310,6 +310,38 @@ class Scanner:
         unit.genre = cand.genre
         unit.total_discs = max(cand.total_discs, 1)
         unit.disc = cand.disc
+        # Phase 3a 发行信息聚合：组内唯一一致才采用，不一致留空 + evidence
+        # 提示（只提醒不清理——条码/目录编号/发行ID/原始日期/多艺人）
+        for field_name, label in (("barcode", "条码"),
+                                  ("catalog_number", "目录编号"),
+                                  ("mb_release_id", "发行ID"),
+                                  ("original_date", "原始发行日期")):
+            values: set[str] = set()
+            for f in cand.audio_files:
+                meta = metas.get(f)
+                if meta is None:
+                    continue
+                value = str(getattr(meta, field_name, "") or "").strip()
+                if value:
+                    values.add(value)
+            if len(values) == 1:
+                setattr(unit, field_name, values.pop())
+            elif len(values) > 1:
+                unit.evidence.append(f"{label}不一致，未采用：{'、'.join(sorted(values)[:3])}")
+        artist_union: list[str] = []
+        for f in cand.audio_files:
+            meta = metas.get(f)
+            for name in (meta.artists if meta else []):
+                if name and name not in artist_union:
+                    artist_union.append(name)
+        if artist_union:
+            unit.artists = artist_union
+        for field_name in ("track_total", "disc_total"):
+            values_num = {getattr(metas[f], field_name, None)
+                          for f in cand.audio_files if f in metas}
+            values_num.discard(None)
+            if len(values_num) == 1:
+                setattr(unit, field_name, values_num.pop())
         unit.audio_files = list(cand.audio_files)
         unit.cue_files = list(cand.cue_paths)
         unit.evidence = unit.evidence + list(cand.evidence)
@@ -334,6 +366,15 @@ class Scanner:
         unit.duration = duration
         for issue in cand.issues:
             unit.add_message(issue)
+        # Phase 2b 完整程度：CUE 引用了不存在的音频 → partial（缺曲是常态，
+        # 只提醒不拦截不拆散）；引用齐全/无 CUE 整夹（成立条件已要求曲号
+        # 1..N 连续）→ complete
+        unit.completeness = ("partial" if any("缺少被引用文件" in i for i in cand.issues)
+                             else "complete")
+        # Phase 2c 复核门禁（仅证据冲突类）：同名异艺人碟片冲突（Phase 1 已按
+        # 最小边界拆分保留）→ 交用户复核确认；其余识别不确定仍只提醒
+        if any("同名但艺术家不同" in i for i in cand.issues):
+            unit.gate = "boundary_conflict"
         # 全自动零干预：边界一律自动采用（原"依据充分才自动/否则需确认"的
         # 策略分支已废除）。推荐结果仍记录在 auto_boundary 供详情展示。
         recommended = (not cand.incomplete and not cand.dispersed and not cand.issues
@@ -385,6 +426,14 @@ class Scanner:
             unit.size = meta.size
             if meta.error:
                 unit.add_message(meta.error)
+            # Phase 3a 发行信息直读（只读事实；不参与命名/用户编辑）
+            unit.track_total = meta.track_total
+            unit.disc_total = meta.disc_total
+            unit.barcode = meta.barcode
+            unit.catalog_number = meta.catalog_number
+            unit.mb_release_id = meta.mb_release_id
+            unit.original_date = meta.original_date
+            unit.artists = list(meta.artists)
 
         # 1. 艺术家：Tag(artist) → Tag(album_artist) → 文件名 → 未知艺术家
         meta_artist = (meta.artist if meta else "") or ""
@@ -516,23 +565,30 @@ class Scanner:
         infos = [load_lyrics(p) for p in lrc_paths]
         candidates = self._candidates_of(tracks)
         bindings = match_lyrics_in_dir(infos, candidates)
-        for info, binding in zip(infos, bindings):
+        # 注意：绑定结果顺序可能被重整（未标记优先），必须按 binding.info 配对，
+        # 不能 zip(infos, bindings)
+        for binding in bindings:
+            info = binding.info
             if not info.ok:
                 att = info.to_attachment(confidence="pending", note=info.error,
                                          link_status="pending", selected=False)
                 pending.append(self._pending_lyrics_unit(source, att, info.error, None))
                 continue
             if binding.candidate is not None:
-                level_label = {1: "同名", 2: "去曲号同名", 3: "唯一标题"}.get(
-                    binding.level, "确定性")
+                level_label = {1: "同名", 2: "去曲号同名", 3: "唯一标题",
+                               4: "语言/变体标记"}.get(binding.level, "确定性")
+                note = (f"自动关联（同目录{level_label}匹配，默认随歌曲移动，"
+                        "取消勾选则保留原位）：" + "；".join(binding.evidence))
+                mark = "、".join(x for x in (binding.language, binding.variant) if x)
+                if mark:
+                    note += f"；歌词版本：{mark}"
                 # 任务书 AC1：自动识别并关联的附件（含 .lrc）默认勾选；
                 # 用户取消勾选后由计划层排除（“歌词未勾选”），绝不顺带移动。
                 att = info.to_attachment(
-                    confidence="high",
-                    note=f"自动关联（同目录{level_label}匹配，默认随歌曲移动，"
-                         "取消勾选则保留原位）：" + "；".join(binding.evidence),
+                    confidence="high", note=note,
                     evidence=binding.evidence, link_status="auto", selected=True,
-                    owner_hint=binding.candidate.title or binding.candidate.name)
+                    owner_hint=binding.candidate.title or binding.candidate.name,
+                    language=binding.language, variant=binding.variant)
                 linked.setdefault(binding.candidate.key, []).append(att)
                 continue
             if binding.claimed_by:
@@ -715,6 +771,8 @@ def merge_units(previous: list[Unit], fresh: list[Unit]) -> tuple[list[Unit], li
         # 用户显式勾选/取消必须跨重扫保留（None=系统默认）：漏拷会导致
         # apply_default_selection 把用户明确取消的项自动勾回
         unit.user_checked = old.user_checked
+        # Phase 2c：用户"确认保留"决议跨重扫保留（gate 本身由扫描/服务层重算）
+        unit.gate_resolved = old.gate_resolved
         unit.boundary_confirmed = bool(old.boundary_confirmed) and not changed
         unit.mode_hint = old.mode_hint or unit.mode_hint
         unit.manual_note = old.manual_note

@@ -1024,6 +1024,30 @@ class MainWindow(QMainWindow):
             errors = result.get("errors") or []
             if errors:
                 self._show_notes("扫描提示", errors)
+        # Phase 4B：联网识别就绪时，扫描完成后对缺发行证据的专辑异步补证
+        if self.service.online_ready():
+            self._run_online_enrich()
+
+    def _run_online_enrich(self) -> None:
+        if self._busy:
+            return
+        self._set_busy(True, "联网识别中…")
+        self.runner.run(lambda progress, cancel: self.service.enrich_online(progress, cancel),
+                        on_done=self._on_enrich_done, on_error=self._on_task_error,
+                        on_progress=self._on_progress,
+                        on_cancelled=self._on_task_cancelled)
+
+    def _on_enrich_done(self, result) -> None:
+        self._set_busy(False)
+        self._refresh_all()
+        if isinstance(result, dict):
+            enriched = result.get("enriched", 0)
+            errors = result.get("errors") or []
+            if enriched:
+                text = f"联网识别：补证 {enriched} 项"
+                if errors:
+                    text += f"｜失败 {len(errors)} 项"
+                self.status_hint(text)
 
     def _remove_source(self, path: str | None = None) -> None:
         if not path:
@@ -1247,6 +1271,13 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         if unit is not None:
             if unit.is_album:
+                # Phase 2c：证据冲突门禁未解决时提供行内复核入口
+                if getattr(unit, "gate", "") and not unit.gate_resolved:
+                    act_gate = QAction("✓ 确认保留（证据冲突复核）", self)
+                    act_gate.triggered.connect(
+                        lambda: self._confirm_gate(unit.id))
+                    menu.addAction(act_gate)
+                    menu.addSeparator()
                 act_boundary = QAction("改选上级 / 子级边界…", self)
                 act_boundary.triggered.connect(lambda: self._change_boundary(unit.id))
                 act_tracks = QAction("改为按散曲整理", self)
@@ -1265,6 +1296,19 @@ class MainWindow(QMainWindow):
             for act in (act_link, act_open_src, act_open_tgt):
                 menu.addAction(act)
         menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def _confirm_gate(self, unit_id: str) -> None:
+        """Phase 2c：确认保留当前处理方式（证据冲突复核），刷新界面。"""
+        count = self.service.resolve_gates([unit_id])
+        if count:
+            self._schedule_save()
+            self._reload_preserving()
+            self.tree_model.rebuild(self.service.state.sources,
+                                    self.service.state.units,
+                                    self.service.state.loose)
+            self._update_status()
+            self._refresh_detail()
+            self._set_status("已确认保留当前处理方式（用户复核）")
 
     def _check_selected(self, checked: bool) -> None:
         rows = self.table.selectionModel().selectedRows()

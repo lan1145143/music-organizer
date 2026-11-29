@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
@@ -15,6 +16,8 @@ from .config import Settings, SettingsStore
 from .domain import naming
 from .domain.models import (OpKind, PlanItem, PlanStatus, SourceRoot,
                             Unit, UnitKind, UnitStatus)
+from .online import (DEFAULT_UA, BangumiClient, MusicBrainzClient, OnlineGateway,
+                     SQLiteCache, Transport)
 from .operations.executor import Executor, RunSummary
 from .operations.history import HistoryStore, RunRecord
 from .operations.undo import UndoPlan, UndoService
@@ -22,8 +25,8 @@ from .paths import DataPaths
 from .planning.plan import Plan, PlanBuilder, PlanOptions
 from .planning.review import summarize as group_summarize
 from .scan.duplicates import detect_duplicates
-from .scan.isolation import (append_isolation_log, isolation_dir, metadata_probe,
-                             select_keep, unique_isolation_name)
+from .scan.isolation import (append_isolation_log, isolation_dir, isolation_log_path,
+                             metadata_probe, select_keep, unique_isolation_name)
 from .task_control import raise_if_cancelled
 from .scan.lyrics_recognizer import (available_encodings, describe_structure,
                                      find_pending_partners, load_lyrics,
@@ -65,6 +68,10 @@ class AppService:
         self.history = HistoryStore(paths.history_dir)
         self.undo_service = UndoService(self.history)
         self.scanner = Scanner()
+        # Phase 4B 联网识别底座（默认禁用；设置启用后按需创建客户端）
+        self.online_cache = SQLiteCache(paths.online_cache_file)
+        self.gateway = OnlineGateway(cache=self.online_cache, enabled=False)
+        self.refresh_online_gate()
         self.last_plan: Plan | None = None
         self.last_run: RunSummary | None = None
         self.startup_notes: list[str] = []
@@ -74,6 +81,7 @@ class AppService:
     # ------------------------------------------------------------------
     def save_settings(self) -> None:
         self.settings_store.save(self.settings)
+        self.refresh_online_gate()
 
     def save_state(self) -> None:
         self.state_store.save(self.state)
@@ -198,6 +206,9 @@ class AppService:
         # 不再进行跨来源散曲专辑聚合与 7 级艺术家推断（album_infer/artist_infer 已删）。
         self.state.last_scan_at = datetime.now().isoformat(timespec="seconds")
         self.state.apply_artist_map()
+        # Phase 2b/2c：发行身份与复核门禁判定必须先于默认勾选——
+        # 未解决门禁的证据冲突项不得被自动勾选
+        self._mark_edition_pending(merged)
         # 新增项目按全自动规则应用默认勾选；用户显式勾选/取消的保持不变
         self.apply_default_selection(merged)
         self.state.notes = errors
@@ -244,6 +255,257 @@ class AppService:
                         if explicit:
                             track.user_checked = False
 
+    @staticmethod
+    def _release_identifiers_distinct(members: list[Unit]) -> tuple[bool, bool]:
+        """(判定为不同发行, 是否由联网证据判定)——发行标识互异才算。
+
+        互异语义：各成员的标识集合**都非空且两两无交集**（同一成员可同时
+        持有条码+目录编号+发行ID，并集大小会把"单成员多标识"误判成互异；
+        存在共同标识 → 视为同一发行，宁保守）。联网证据（MusicBrainz）
+        优先于本地标签证据；单边缺失/全部相同 → 证据不足，返回 False。
+        """
+        def online_set(unit: Unit) -> set[str]:
+            mb = (getattr(unit, "online_evidence", None) or {}).get("mb") or {}
+            values = set()
+            for field_name in ("barcode", "catalog_number", "mbid"):
+                value = (mb.get(field_name) or "").strip()
+                if value:
+                    values.add(value)
+            return values
+
+        def local_set(unit: Unit) -> set[str]:
+            values = set()
+            for field_name in ("barcode", "catalog_number", "mb_release_id"):
+                value = (getattr(unit, field_name, "") or "").strip()
+                if value:
+                    values.add(value)
+            return values
+
+        online_sets = [online_set(u) for u in members]
+        if all(online_sets) and not set.intersection(*online_sets):
+            return True, True
+        local_sets = [local_set(u) for u in members]
+        if all(local_sets) and not set.intersection(*local_sets):
+            return True, False
+        return False, False
+
+    @staticmethod
+    def _mark_edition_pending(units: list[Unit]) -> None:
+        """Phase 2b 发行身份：同名发行待定判定（重扫全量重算，先清后标）。
+
+        归组键 =（整理用艺术家, 年份, 专辑名）normcase；组内整夹
+        (文件数, 音频总字节) 不同 → 内容不同 → 本地证据无法区分
+        "同专辑不同版本（普通/豪华/重制/现场）"与"同名不同专辑"
+        → 一律 edition_state="pending" 保持待定（md §2.5 零误合并）。
+        仅标记与提醒，绝不改目标路径（2a 规范 + 计划内 (2) 改名已保证
+        分别保存）、绝不阻断；同内容副本走确定重复流程不标待定；
+        年份不同者 2a 年份前缀已可区分，不标；散曲不参与；失联不参与；
+        专辑名为空（未分类专辑）不冒充发行身份。深度证据（条码/目录编号/
+        曲目表比对）属 Phase 3 元数据深解析，届时升级判定。
+        """
+        for unit in units:
+            unit.edition_state = ""
+            # 仅清 edition_pending 门禁（boundary_conflict 由扫描期边界判定管理，
+            # 不归本函数）；重扫时单元重建本就清零，此处保证内存内重算同样幂等
+            if unit.gate == "edition_pending":
+                unit.gate = ""
+        groups: dict[tuple[str, str, str], list[Unit]] = {}
+        for unit in units:
+            if not unit.is_album or unit.status == UnitStatus.MISSING.value:
+                continue
+            album_name = (unit.album or "").strip()
+            if not album_name:
+                continue
+            key = (os.path.normcase(naming.display_artist(unit).strip()),
+                   os.path.normcase((unit.year or "").strip()),
+                   os.path.normcase(album_name))
+            groups.setdefault(key, []).append(unit)
+        for members in groups.values():
+            if len(members) < 2:
+                continue
+            fingerprints = {(u.file_count, u.size) for u in members}
+            if len(fingerprints) > 1:
+                # Phase 3a 门禁证据升级：发行标识（条码/目录编号/发行ID）非空且
+                # 互不相同 → 正面判定为不同发行，不设门禁（深度证据取代猜测）
+                # Phase 4B：本地标签缺失时，联网补证的 MusicBrainz 发行标识同等参与
+                distinct_local, distinct_online = \
+                    AppService._release_identifiers_distinct(members)
+                if distinct_local or distinct_online:
+                    for unit in members:
+                        unit.add_message("同名专辑的联网发行证据不同（MusicBrainz）："
+                                         "判定为不同发行，分别保存" if distinct_online
+                                         else "同名专辑的发行标识不同（条码/目录编号/发行ID）："
+                                         "判定为不同发行，分别保存")
+                    continue
+                for unit in members:
+                    unit.edition_state = "pending"
+                    # Phase 2c：同名发行待定属证据冲突 → 复核门禁（确认保留后可执行）
+                    unit.gate = "edition_pending"
+                    unit.add_message("同名发行多份且内容不同（可能是同专辑的不同版本，"
+                                     "也可能是同名不同专辑），证据不足保持待定："
+                                     "将分别保存、绝不合并，可手动指定目标区分")
+
+    def resolve_gates(self, unit_ids: list[str]) -> int:
+        """用户复核确认：清除证据冲突门禁（保留信息性提醒），决议跨重扫保留。
+
+        仅置 gate_resolved=True 并记录决议消息；不改目标路径、不改识别事实
+        （edition_state/completeness 保持原值），门禁解除后项回可整理组。
+        """
+        ids = set(unit_ids)
+        changed = 0
+        for unit in self.state.units:
+            if unit.id in ids and getattr(unit, "gate", "") and not unit.gate_resolved:
+                unit.gate_resolved = True
+                unit.add_message("已确认保留当前处理方式（用户复核）")
+                changed += 1
+        if changed:
+            self.save_state()
+        return changed
+
+    # ------------------------------------------------------------------
+    # 联网识别（Phase 4B 底座，只读补证）
+    # ------------------------------------------------------------------
+    def refresh_online_gate(self) -> None:
+        """设置变化后重建联网网关：禁用不持活动客户端，启用按需建（含代理）。"""
+        if not self.settings.online_enabled:
+            self.gateway = OnlineGateway(cache=self.online_cache, enabled=False)
+            return
+        gateway = OnlineGateway(cache=self.online_cache,
+                                enabled=not self.settings.online_offline)
+        if gateway.mb is None:
+            gateway.mb = MusicBrainzClient(Transport(ua=DEFAULT_UA,
+                                                     proxy=self.settings.online_proxy))
+            gateway.bg = BangumiClient(Transport(ua=DEFAULT_UA,
+                                                 proxy=self.settings.online_proxy))
+        self.gateway = gateway
+
+    def online_ready(self) -> bool:
+        """联网识别是否就绪：设置启用 + 网关可用 + 未离线。"""
+        return (bool(self.settings.online_enabled) and bool(self.gateway.enabled)
+                and not self.gateway.offline)
+
+    def _online_candidates(self) -> list[Unit]:
+        """联网补证候选：缺发行标识的专辑 + 未解决的同名发行门禁（按专辑去重）。
+
+        已有联网证据的不重复补（negative 缓存同时挡住重复打 API）；
+        失联、专辑名为空、散曲/压缩包不参与。
+        """
+        picked: list[Unit] = []
+        seen: set[tuple[str, str]] = set()
+        for unit in self.state.units:
+            if not unit.is_album or unit.status == UnitStatus.MISSING.value:
+                continue
+            album_name = (unit.album or "").strip()
+            if not album_name:
+                continue
+            unresolved = unit.gate == "edition_pending" and not unit.gate_resolved
+            has_identifier = bool((unit.barcode or "").strip()
+                                  or (unit.catalog_number or "").strip()
+                                  or (unit.mb_release_id or "").strip())
+            if (has_identifier and not unresolved) or unit.online_evidence.get("mb"):
+                continue
+            key = (os.path.normcase(naming.display_artist(unit).strip()),
+                   os.path.normcase(album_name))
+            if key in seen:
+                continue
+            seen.add(key)
+            picked.append(unit)
+        return picked
+
+    @staticmethod
+    def _album_track_titles(unit: Unit) -> list[str]:
+        """专辑内曲目名（标签优先、缺标签回退文件名去曲号主干）——只读。"""
+        from .scan.audio import read_audio
+        titles: list[str] = []
+        for path in unit.audio_files[:50]:
+            title = ""
+            try:
+                title = (read_audio(path).title or "").strip()
+            except Exception:  # noqa: BLE001 - 解析失败回退文件名主干
+                title = ""
+            if not title:
+                title = re.sub(r"^\s*\d{1,3}\s*[.\-_、]?\s*", "", Path(path).stem)
+            if title:
+                titles.append(title)
+        return titles
+
+    def enrich_online(self, progress: ProgressFn = _noop, cancel=None) -> dict:
+        """联网补证（只读）：缺发行证据的专辑查 MusicBrainz/Bangumi。
+
+        证据只进 online_evidence/messages；随后全量重算同名发行判定
+        （标识互异→解除门禁，走既有链路，不新增门禁类别）；
+        绝不写音频标签、绝不移动文件；禁用/离线直接跳过。
+        """
+        if not self.online_ready():
+            return {"skipped": "offline" if self.gateway.offline else "disabled",
+                    "enriched": 0, "resolved": 0, "candidates": 0, "errors": []}
+        candidates = self._online_candidates()
+        # 同名同艺术家组共享同一查询与缓存键：一份证据应用到全组各成员
+        units_by_key: dict[tuple[str, str], list[Unit]] = {}
+        for unit in self.state.units:
+            if unit.is_album and unit.status != UnitStatus.MISSING.value:
+                key = (os.path.normcase(naming.display_artist(unit).strip()),
+                       os.path.normcase((unit.album or "").strip()))
+                units_by_key.setdefault(key, []).append(unit)
+        gates_before = {u.id: u.gate for u in self.state.units}
+        errors: list[str] = []
+        enriched = 0
+        for index, unit in enumerate(candidates, start=1):
+            raise_if_cancelled(cancel)
+            progress(f"联网补证 {unit.album}…", index - 1, len(candidates))
+            titles = self._album_track_titles(unit)
+            try:
+                evidence = self.gateway.enrich_album(
+                    naming.display_artist(unit), unit.album, titles)
+            except Exception as exc:  # noqa: BLE001 - 单张失败不拖垮整批
+                errors.append(f"{unit.album}：{exc}")
+                continue
+            if not (evidence.get("mb") or evidence.get("bg")):
+                continue            # 无结果（negative）：不计 enriched
+            key = (os.path.normcase(naming.display_artist(unit).strip()),
+                   os.path.normcase((unit.album or "").strip()))
+            for member in units_by_key.get(key, [unit]):
+                if member.online_evidence.get("mb"):
+                    continue
+                # 各成员独立副本（外层浅拷贝 + 内层 dict 拷贝），互不串改
+                member.online_evidence = {
+                    k: (dict(v) if isinstance(v, dict) else v)
+                    for k, v in evidence.items()}
+                self._note_online_evidence(member)
+                enriched += 1
+        resolved = 0
+        if enriched:
+            self._mark_edition_pending(self.state.units)
+            resolved = sum(1 for u in self.state.units
+                           if gates_before.get(u.id) == "edition_pending" and not u.gate)
+            self.apply_default_selection(self.state.units)
+            self.save_state()
+        progress("联网补证完成", len(candidates), len(candidates))
+        return {"skipped": "", "enriched": enriched, "resolved": resolved,
+                "candidates": len(candidates), "errors": errors}
+
+    @staticmethod
+    def _note_online_evidence(unit: Unit) -> None:
+        """把联网证据写成只读提醒消息（识别依据卡同步显示）。"""
+        mb = unit.online_evidence.get("mb") or {}
+        if mb:
+            parts = [f"联网证据（MusicBrainz）：{mb.get('title') or unit.album}"]
+            if mb.get("date"):
+                parts.append(mb["date"])
+            if mb.get("catalog_number"):
+                parts.append(f"目录编号 {mb['catalog_number']}")
+            if mb.get("barcode"):
+                parts.append(f"条码 {mb['barcode']}")
+            if mb.get("coverage"):
+                parts.append(f"曲目覆盖 {mb['coverage']}")
+            unit.add_message(" · ".join(parts))
+        bg = unit.online_evidence.get("bg") or {}
+        if bg.get("name"):
+            works = "、".join(f"{w.get('name')}（{w.get('relation')}）"
+                              for w in (bg.get("works") or [])[:2])
+            unit.add_message(f"联网证据（Bangumi）：{bg['name']}"
+                             + (f" · 作品候选：{works}" if works else ""))
+
     def apply_default_selection(self, units: list[Unit] | None = None) -> int:
         """全自动默认勾选：除来源失联外，所有单元 100% 默认勾选。
 
@@ -253,6 +515,12 @@ class AppService:
         changed = 0
         for unit in units:
             if unit.status == UnitStatus.MISSING.value:
+                if unit.checked:
+                    changed += 1
+                unit.checked = False
+                continue
+            # Phase 2c：未解决门禁的证据冲突项不自动勾选（必须经用户复核）
+            if getattr(unit, "gate", "") and not unit.gate_resolved:
                 if unit.checked:
                     changed += 1
                 unit.checked = False
@@ -540,18 +808,18 @@ class AppService:
         try:
             artist_dir, _reused = self.resolve_artist_dir(artist)
             if unit.is_album:
-                # 专辑层取元数据专辑名（与 naming.album_target_dir 同一规则）
-                folder = (unit.album or "").strip() or naming.UNKNOWN_ALBUM
+                # 专辑层 = `年份 - 专辑名`（与 naming.album_target_dir 同一规则，
+                # 两级目录规范冻结；预览/计划必须同一规则，改一处必改另一处）
+                folder = naming.album_layer_name(unit)
                 return str(Path(self.settings.target_dir)
-                           / artist_dir / naming.sanitize_album(folder))
+                           / artist_dir / folder)
             if unit.is_track:
                 probe = Unit(kind=UnitKind.TRACK.value, path=unit.path,
                              title=unit.title, artist=unit.artist, album=unit.album,
                              album_artist=artist, track=unit.track, total_discs=unit.total_discs,
-                             disc=unit.disc, fmt=unit.fmt)
+                             disc=unit.disc, fmt=unit.fmt, year=unit.year)
                 return str(naming.track_target_path(self.settings.target_dir, probe,
-                                                    self.settings.template,
-                                                    self.settings.track_digits,
+                                                    digits=self.settings.track_digits,
                                                     artist_dir=artist_dir))
         except naming.NamingError as exc:
             return f"（仍缺必要信息：{exc}）"
@@ -728,8 +996,11 @@ class AppService:
             if result.status == "success":
                 iso_dir = Path(item.target).parent
                 iso_dirs.add(str(iso_dir))
+                # 隔离日志固定写入工具数据目录（Phase 1 追加项）：
+                # 用户音乐库内不得出现任何程序日志文件
                 ok = append_isolation_log(
-                    iso_dir, Path(item.target).name, item.source,
+                    isolation_log_path(self.paths.log_dir),
+                    Path(item.target).name, item.source,
                     str(item.extra.get("keep_path") or ""))
                 if not ok:
                     log_errors.append(f"{Path(item.target).name}：隔离日志写入失败")

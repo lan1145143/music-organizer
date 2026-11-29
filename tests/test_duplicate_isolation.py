@@ -153,10 +153,10 @@ def test_unique_isolation_name_appends_dup_suffix(tmp_path):
 
 
 def test_isolation_log_line_format(tmp_path):
-    dest = tmp_path / ISO_DIR
-    assert append_isolation_log(dest, "晴天 (128kbps).mp3",
+    log_path = tmp_path / "logs" / "isolation_log.txt"
+    assert append_isolation_log(log_path, "晴天 (128kbps).mp3",
                                 r"D:\Music\Old\晴天.mp3", r"D:\Music\Jay\晴天.flac")
-    text = (dest / "isolation_log.txt").read_text(encoding="utf-8")
+    text = log_path.read_text(encoding="utf-8")
     assert "移入文件: \"晴天 (128kbps).mp3\"" in text
     assert "原路径: \"D:\\Music\\Old\\晴天.mp3\"" in text
     assert "保留版本: \"D:\\Music\\Jay\\晴天.flac\"" in text
@@ -199,12 +199,14 @@ def test_isolate_moves_copies_and_writes_log(tmp_path):
     assert out["moved"] == 1
     iso = src / ISO_DIR
     assert iso.is_dir()
-    moved = [p for p in iso.iterdir() if p.name != "isolation_log.txt"]
-    assert len(moved) == 1 and moved[0].suffix == ".wav"
+    moved = list(iso.iterdir())
+    assert len(moved) == 1 and moved[0].suffix == ".wav", \
+        "隔离目录内只有音乐文件（日志已迁出到工具数据目录）"
     # 保留版本仍在来源目录（仅剩一份）
     assert len(_originals(src)) == 1
-    log = (iso / "isolation_log.txt").read_text(encoding="utf-8")
+    log = (service.paths.log_dir / "isolation_log.txt").read_text(encoding="utf-8")
     assert "移入文件:" in log and "原路径:" in log and "保留版本:" in log
+    assert not (iso / "isolation_log.txt").exists(), "音乐库内不得有程序日志"
     # 状态更新：重复组清空、副本单元已移除、历史可追溯
     assert service.state.duplicate_groups == []
     runs = service.history.list_runs()
@@ -267,8 +269,10 @@ def test_undo_isolation_restores_original_files(tmp_path):
     assert undo_record.counts.get("success") == 1
     # 两份副本都回到来源目录
     assert len(list(src.rglob("晴天.wav"))) == 2
-    # 隔离日志保留（审计记录不随撤销删除），目录未误删
-    assert (iso / "isolation_log.txt").is_file()
+    # 隔离目录内已无日志 → 撤销回搬后为空且属本次新建 → 一并清理（不留空壳）
+    assert not iso.exists()
+    # 隔离日志保留在工具数据目录（审计记录不随撤销删除）
+    assert (service.paths.log_dir / "isolation_log.txt").is_file()
 
 
 def test_isolation_groups_skip_missing_members(tmp_path):

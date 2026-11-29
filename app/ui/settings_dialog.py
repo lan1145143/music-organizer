@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDialog,
                                QVBoxLayout, QWidget)
 
 from ..config import BackgroundConfig, Settings
-from ..domain.naming import TEMPLATE_LABELS
 from .theme import PALETTES, THEME_ORDER
 
 ACCENT_PRESETS = ["#3B6EA5", "#52796F", "#7B5EA7", "#B26B00", "#C0392B", "#2C7A7B"]
@@ -120,13 +119,9 @@ class SettingsDialog(QDialog):
         self.panel_opacity = self._slider(bg_form, "面板透明度", minimum=50)
         layout.addWidget(bg_box)
 
-        # 整理规则
+        # 整理规则（目录模板已随两级目录规范冻结退役：`艺术家/年份 - 专辑名/`）
         rule_box = QGroupBox("整理规则")
         rule_form = QFormLayout(rule_box)
-        self.template_combo = QComboBox()
-        for key, label in TEMPLATE_LABELS.items():
-            self.template_combo.addItem(f"{key}：{label}", key)
-        rule_form.addRow("散曲目录模板", self.template_combo)
         self.digits_spin = QSpinBox()
         self.digits_spin.setRange(1, 4)
         rule_form.addRow("曲号位数", self.digits_spin)
@@ -137,6 +132,24 @@ class SettingsDialog(QDialog):
         self.auto_copy_archive.setWordWrap(True)
         rule_form.addRow("", self.auto_copy_archive)
         layout.addWidget(rule_box)
+
+        # 联网识别（Phase 4B 底座：默认关；只读补证，绝不改写音频标签）
+        online_box = QGroupBox("联网识别")
+        online_form = QFormLayout(online_box)
+        self.online_check = QCheckBox(
+            "启用联网识别（扫描后对缺少发行证据的专辑联网补证）")
+        online_form.addRow("", self.online_check)
+        self.proxy_edit = QLineEdit()
+        self.proxy_edit.setPlaceholderText("留空直连；例如 http://127.0.0.1:7890")
+        online_form.addRow("代理", self.proxy_edit)
+        self.offline_check = QCheckBox("一键离线（临时禁止一切联网请求）")
+        online_form.addRow("", self.offline_check)
+        online_note = QLabel("只读证据补全：查询 MusicBrainz / Bangumi 供识别参考，"
+                             "绝不改写音频标签、绝不移动文件。")
+        online_note.setObjectName("Muted")
+        online_note.setWordWrap(True)
+        online_form.addRow("", online_note)
+        layout.addWidget(online_box)
 
         # 数据目录
         data_box = QGroupBox("数据目录")
@@ -195,10 +208,11 @@ class SettingsDialog(QDialog):
         self.intensity.setValue(int(bg.intensity * 100))
         self.mask.setValue(int(bg.mask * 100))
         self.panel_opacity.setValue(int(bg.panel_opacity * 100))
-        index = self.template_combo.findData(s.template)
-        self.template_combo.setCurrentIndex(max(0, index))
         self.digits_spin.setValue(s.track_digits)
         self.verify_check.setChecked(s.verify_hash)
+        self.online_check.setChecked(s.online_enabled)
+        self.proxy_edit.setText(s.online_proxy)
+        self.offline_check.setChecked(s.online_offline)
         self.data_label.setText(f"数据目录：{self.paths.describe()}")
 
     def _update_accent_button(self) -> None:
@@ -273,9 +287,11 @@ class SettingsDialog(QDialog):
         bg.intensity = self.intensity.value() / 100
         bg.mask = self.mask.value() / 100
         bg.panel_opacity = self.panel_opacity.value() / 100
-        s.template = self.template_combo.currentData() or "A"
         s.track_digits = self.digits_spin.value()
         s.verify_hash = self.verify_check.isChecked()
+        s.online_enabled = self.online_check.isChecked()
+        s.online_proxy = self.proxy_edit.text().strip()
+        s.online_offline = self.offline_check.isChecked()
         return s
 
     def _emit_preview(self) -> None:

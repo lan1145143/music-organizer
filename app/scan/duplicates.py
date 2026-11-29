@@ -33,18 +33,19 @@ def hash_file(path: str | Path, progress=None, base: int = 0, total: int = 0) ->
 
 
 def audio_signature(unit: Unit, hasher=hash_file) -> str:
-    """单元音频内容的组合签名（整夹为所有音频哈希排序后合并）。"""
+    """单元音频内容的组合签名（整夹为所有音频哈希排序后合并）。
+
+    Phase 1 缺陷 #4：哈希失败不再静默跳过——旧版会以"可读子集"甚至空集合
+    生成签名，两个不可读专辑会以 sha256("") 撞成"确定重复"（评审样例已
+    验证）。任一文件哈希失败直接上抛 OSError，由 detect_duplicates 记入
+    hash_failures 明细并排除该单元，证据不足绝不判定重复。
+    """
+    paths = [unit.path] if unit.is_track else sorted(unit.audio_files)
+    if not paths:
+        return ""
+    hashes = [hasher(p) for p in paths]   # OSError 直接上抛，不静默吞掉
     if unit.is_track:
-        try:
-            return hasher(unit.path)
-        except OSError:
-            return ""
-    hashes = []
-    for path in sorted(unit.audio_files):
-        try:
-            hashes.append(hasher(path))
-        except OSError:
-            continue
+        return hashes[0]
     # 按哈希集合排序后拼接：两副本文件名不同（跨来源抓轨常态）时
     # 逐文件哈希集合相同，按路径排序会让拼接顺序不同而判不出重复
     digest = hashlib.sha256("\n".join(sorted(hashes)).encode("ascii"))

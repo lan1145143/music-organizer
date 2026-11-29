@@ -14,6 +14,12 @@ from typing import Callable
 from ..domain import naming
 from ..domain.models import (OpKind, PlanItem, PlanStatus, Unit, UnitKind, UnitStatus)
 from ..scan.audio import AUDIO_EXTS as AUDIO_SUFFIXES
+from ..scan.attachments import IMAGE_EXTS, INFO_EXTS, LOG_EXTS
+from ..scan.constants import is_archive_file
+
+# 连带附属资料白名单（Phase 1 缺陷 #3）：仅附件类扩展名 + 压缩包；
+# .xlsx/.exe/.docx 等无关文件一律保留原位（精准搬运，绝不越界带走）。
+_COMPANION_EXTS = IMAGE_EXTS | LOG_EXTS | INFO_EXTS
 
 
 @dataclass
@@ -94,16 +100,68 @@ class Plan:
             seen[naming.normalize_key(item.target)] = item.id
 
 
+def _unit_audio_ext(unit: Unit) -> str:
+    """单元音频格式的统一扩展名（小写、无点）；整夹内部混合 → 空串。
+
+    散曲：fmt → 路径扩展名兜底；整夹：内部音频扩展名唯一时取之，
+    混合格式不参与后缀判定（内部原样语义，撞名走改名兜底）。
+    """
+    if unit.is_track:
+        ext = (unit.fmt or os.path.splitext(unit.path)[1]).strip().lower()
+        return ext.lstrip(".")
+    exts = {os.path.splitext(f)[1].strip().lower() for f in unit.audio_files}
+    if len(exts) != 1:
+        return ""
+    return exts.pop().lstrip(".")
+
+
+def _format_suffix_map(units: list[Unit]) -> dict[str, str]:
+    """同发行多格式共存判定（两级目录规范，AGENTS.md §3）。
+
+    归组键 =（normcase 整理用艺术家, normcase 专辑名）；专辑名为空不参与
+    （"未分类专辑"不冒充发行身份）。组内出现 ≥2 种音频扩展名 → 组内每个
+    单元的专辑层加 ` [扩展名大写]` 后缀（如 [FLAC]/[MP3]）；单一格式保持
+    干净目录。失联单元不参与（文件已不在库中）。
+    """
+    groups: dict[tuple[str, str], set[str]] = {}
+    for unit in units:
+        if unit.status == UnitStatus.MISSING.value:
+            continue
+        album_name = (unit.album or "").strip()
+        ext = _unit_audio_ext(unit)
+        if not album_name or not ext:
+            continue
+        key = (os.path.normcase(naming.display_artist(unit).strip()),
+               os.path.normcase(album_name))
+        groups.setdefault(key, set()).add(ext)
+    suffix_map: dict[str, str] = {}
+    for unit in units:
+        album_name = (unit.album or "").strip()
+        ext = _unit_audio_ext(unit)
+        if not album_name or not ext or unit.status == UnitStatus.MISSING.value:
+            continue
+        key = (os.path.normcase(naming.display_artist(unit).strip()),
+               os.path.normcase(album_name))
+        if len(groups.get(key, set())) >= 2:
+            suffix_map[unit.id] = f"[{ext.upper()}]"
+    return suffix_map
+
+
 class PlanBuilder:
     def __init__(self, options: PlanOptions) -> None:
         self.options = options
         self.messages: list[str] = []
         self.excluded: list[dict] = []
+        self._source_roots: list[str] = []
+        self._suffix_map: dict[str, str] = {}
 
     # ------------------------------------------------------------------
     def build(self, units: list[Unit], log: dict[str, str] | None = None,
               source_roots: list[str] | None = None) -> Plan:
         plan = Plan(options=self.options)
+        # 显式来源根（服务层必传）：供连带资料守卫判断"上级是否越出来源根"。
+        # 未传入（旧测试直调）时不启用守卫，保持既有行为。
+        self._source_roots = [str(r) for r in (source_roots or [])]
         log = log or {}
         target_root = Path(self.options.target_root) if self.options.target_root else None
         if target_root is None or not str(target_root).strip():
@@ -133,6 +191,9 @@ class PlanBuilder:
 
         albums = [u for u in units if u.is_album and u.status != "missing"]
         tracks = [u for u in units if u.is_track and u.status != "missing"]
+        # 同发行多格式共存判定（两级目录规范）：全量非失联单元参与归组，
+        # 与勾选无关——后缀反映库内"多套格式并存"的事实，目标随计划重建保持稳定
+        self._suffix_map = _format_suffix_map(units)
 
         items: list[PlanItem] = []
 
@@ -299,10 +360,23 @@ class PlanBuilder:
             item.status = PlanStatus.SKIPPED.value
             item.add_message("来源目录不存在或已变化，本次跳过")
             return item
+        # Phase 2c 纵深防御：未解决门禁的证据冲突项绝不进入执行
+        # （即使被勾选；执行器只跑 READY，这里再加一道保险）
+        if getattr(album, "gate", "") and not getattr(album, "gate_resolved", False):
+            item.status = PlanStatus.BLOCKED.value
+            item.add_message("证据冲突待复核：确认保留当前处理方式后才可执行"
+                             "（整理中心或列表内可确认）")
+            return item
 
-        target = self._album_target(album, target_root)
+        target = self._album_target(album, target_root,
+                                    format_suffix=self._suffix_map.get(album.id))
         item.target = str(target)
         item.details = self._album_details(source)
+        if (album.album or "").strip() and not (album.year or "").strip():
+            item.add_message("元数据无年份，专辑目录省略年份")
+        suffix = self._suffix_map.get(album.id)
+        if suffix:
+            item.details.append(f"同发行多格式共存：专辑目录加 {suffix} 后缀")
         artist_dir_name, artist_reused = self._artist_dir(album)
         item.extra["artist_dir"] = {"name": artist_dir_name, "reused": artist_reused}
         item.details.insert(0, "艺术家目录：" + (
@@ -344,15 +418,22 @@ class PlanBuilder:
     def _companion_materials(self, album: Unit) -> tuple[list[str], list[str]]:
         """整夹同级/上级的分散附属资料（原“资料分散”拦截项 → 连带打包）。
 
-        只连带**无歧义**的附件类文件（图片/日志/文本/校验文件等），
+        只连带**无歧义**的附件类文件（白名单：图片/日志/文本/校验/歌词 +
+        压缩包；.xlsx/.exe 等无关文件一律保留原位——Phase 1 缺陷 #3），
         不连带目录、不连带音频（音频已由扫描归入各自单元）、
-        不连带其它专辑的资料（同级存在其它音频目录时整个上级跳过）。
+        不连带其它专辑的资料（同级存在其它音频目录时整个上级跳过），
+        且上级必须仍在来源根范围内（整夹边界=来源根时绝不越界收集）。
         返回 (文件路径列表, 提示列表)。
         """
         boundary = Path(album.boundary_path or album.path)
         parent = boundary.parent
         if not parent.is_dir():
             return [], []
+        # 来源根守卫（Phase 1 缺陷 #3）：上级不在任何来源根内（含整夹边界
+        # 恰为来源根的情形）→ 一律不收集，严禁越出来源根边界带走无关文件
+        if self._source_roots and not any(
+                _inside_tree(parent, root) for root in self._source_roots):
+            return [], ["上级目录不在任何来源根内，分散资料不自动连带（保留原位）"]
         # 上级还包含其它"带音频的目录"时不自动扩大：歧义，保留原位
         try:
             sibling_audio_dirs = [e for e in parent.iterdir()
@@ -370,8 +451,11 @@ class PlanBuilder:
                 if entry == boundary:
                     continue
                 if entry.is_file():
-                    if entry.suffix.lower() in AUDIO_SUFFIXES or entry.suffix.lower() == ".cue":
+                    ext = entry.suffix.lower()
+                    if ext in AUDIO_SUFFIXES or ext == ".cue":
                         continue  # 音频/CUE 由散曲单元单独处理
+                    if ext not in _COMPANION_EXTS and not is_archive_file(entry):
+                        continue  # 非附件类文件（.xlsx/.exe…）一律保留原位
                     companions.append(str(entry))
         except OSError:
             return [], notes
@@ -379,12 +463,13 @@ class PlanBuilder:
             notes.append(f"连带附属资料 {len(companions)} 项随整夹移动")
         return companions, notes
 
-    def _album_target(self, album: Unit, target_root: Path) -> Path:
+    def _album_target(self, album: Unit, target_root: Path,
+                      format_suffix: str | None = None) -> Path:
         if album.target_override:
             return Path(album.target_override)
         artist_dir, _reused = self._artist_dir(album)
-        return naming.album_target_dir(target_root, album, self.options.template,
-                                       artist_dir)
+        return naming.album_target_dir(target_root, album, artist_dir=artist_dir,
+                                       format_suffix=format_suffix)
 
     def _artist_dir(self, unit: Unit) -> tuple[str, bool]:
         """整理艺术家对应的真实目标目录名（已有目录复用其原名）。"""
@@ -406,13 +491,24 @@ class PlanBuilder:
         item.extra = {"unit": track}
         if track.dup_role == "duplicate":
             return self._duplicate_item(track, target_root)
+        # Phase 2c 纵深防御：未解决门禁的证据冲突项绝不进入执行
+        if getattr(track, "gate", "") and not getattr(track, "gate_resolved", False):
+            item.status = PlanStatus.BLOCKED.value
+            item.add_message("证据冲突待复核：确认保留当前处理方式后才可执行"
+                             "（整理中心或列表内可确认）")
+            return item
         try:
             target = (Path(track.target_override) if track.target_override
                       else naming.track_target_path(
-                          target_root, track, self.options.template,
-                          self.options.digits,
-                          artist_dir=self._artist_dir(track)[0]))
+                          target_root, track, digits=self.options.digits,
+                          artist_dir=self._artist_dir(track)[0],
+                          format_suffix=self._suffix_map.get(track.id)))
             item.target = str(target)
+            if (track.album or "").strip() and not (track.year or "").strip():
+                item.add_message("元数据无年份，专辑目录省略年份")
+            suffix = self._suffix_map.get(track.id)
+            if suffix:
+                item.details.append(f"同发行多格式共存：专辑目录加 {suffix} 后缀")
         except naming.NamingError as exc:
             item.status = PlanStatus.BLOCKED.value
             item.add_message(str(exc))
@@ -492,13 +588,16 @@ class PlanBuilder:
             if not cue_path or not Path(cue_path).is_file():
                 continue
             try:
+                track_suffix = self._suffix_map.get(track.id)
                 cue_target = (target_root.joinpath(
-                    *naming.album_dir_parts(track, self.options.template,
-                                            artist_dir=self._artist_dir(track)[0]))
+                    *naming.album_dir_parts(track,
+                                            artist_dir=self._artist_dir(track)[0],
+                                            format_suffix=track_suffix))
                               / Path(cue_path).name)
                 track_target = naming.track_target_path(
-                    target_root, track, self.options.template, self.options.digits,
-                    artist_dir=self._artist_dir(track)[0])
+                    target_root, track, digits=self.options.digits,
+                    artist_dir=self._artist_dir(track)[0],
+                    format_suffix=track_suffix)
             except naming.NamingError:
                 continue
             old_rel = os.path.relpath(track.path, Path(cue_path).parent)

@@ -467,6 +467,9 @@ class ReviewCenterDialog(QDialog):
         if review is None:
             review = evaluate_unit(unit)
         text = "；".join(review.blockers)
+        if "证据冲突待复核" in text:
+            acts.append(("✓ 确认保留",
+                         lambda _=False, u=unit: self._confirm_gate(u)))
         if "缺少歌曲名" in text:
             acts.append(("补全歌曲名…", lambda _=False, u=unit: self._edit_field(u, "title", "歌曲名")))
         if "缺少歌曲艺术家" in text:
@@ -491,6 +494,11 @@ class ReviewCenterDialog(QDialog):
         if unit.status == UnitStatus.NEEDS_LINK.value and unit.kind == "attachment":
             acts.append(("处理歌词…", lambda _=False: self._open_lyrics()))
         return acts
+
+    def _confirm_gate(self, unit) -> None:
+        """Phase 2c：用户复核确认，清除该单元的证据冲突门禁（决议跨重扫保留）。"""
+        count = self.service.resolve_gates([unit.id])
+        self._after_action("已确认保留当前处理方式（用户复核）" if count else "")
 
     def _after_action(self, note: str = "") -> None:
         if note:

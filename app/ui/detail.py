@@ -260,6 +260,49 @@ class AttachmentDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+def _release_info_lines(unit: Unit) -> list[tuple[str, str]]:
+    """Phase 3a 发行信息只读行（有值才显示；只读事实，不参与编辑）。"""
+    lines: list[tuple[str, str]] = []
+    for label, value in (("条码", getattr(unit, "barcode", "")),
+                         ("目录编号", getattr(unit, "catalog_number", "")),
+                         ("原始发行日期", getattr(unit, "original_date", "")),
+                         ("发行ID", getattr(unit, "mb_release_id", ""))):
+        text = str(value or "").strip()
+        if text:
+            lines.append(("·", f"{label}：{text}"))
+    artists = list(getattr(unit, "artists", None) or [])
+    if artists:
+        shown = "、".join(artists[:4])
+        more = f" 等 {len(artists)} 位" if len(artists) > 4 else ""
+        lines.append(("·", f"艺人：{shown}{more}"))
+    # Phase 4B 联网补证（只读证据，有才显示）
+    online = getattr(unit, "online_evidence", None) or {}
+    mb = online.get("mb") or {}
+    if mb:
+        bits = []
+        if mb.get("date"):
+            bits.append(mb["date"])
+        if mb.get("label"):
+            bits.append(mb["label"])
+        if mb.get("catalog_number"):
+            bits.append(f"目录编号 {mb['catalog_number']}")
+        if mb.get("barcode"):
+            bits.append(f"条码 {mb['barcode']}")
+        if mb.get("coverage"):
+            bits.append(f"曲目覆盖 {mb['coverage']}")
+        text = f"联网证据（MusicBrainz）：{mb.get('title') or ''}"
+        if bits:
+            text += "（" + "，".join(bits) + "）"
+        lines.append(("·", text))
+    bg = online.get("bg") or {}
+    if bg.get("name"):
+        works = "；".join(f"{w.get('name')}（{w.get('relation')}）"
+                          for w in (bg.get("works") or [])[:2])
+        lines.append(("·", f"联网证据（Bangumi）：{bg['name']}"
+                      + (f" · 作品候选：{works}" if works else "")))
+    return lines
+
+
 class EvidenceCard(QFrame):
     """识别依据卡片：盾牌图标 + 章节名 + 右侧徽章 + 结构化依据列表。"""
 
@@ -792,6 +835,7 @@ class DetailPanel(QWidget):
             lines.append(("○", "未识别到专辑：目标将使用“未分类专辑”目录"))
         for item in unit.evidence:
             lines.append(("·", item))
+        lines.extend(_release_info_lines(unit))
         warnings = [m for m in unit.messages
                     if ("专辑" in m or "年份" in m or "曲号" in m)
                     and not m.startswith("缺少")]
@@ -809,6 +853,7 @@ class DetailPanel(QWidget):
             lines.append(("○", "尚未确认整夹范围"))
         for item in unit.evidence:
             lines.append(("·", item))
+        lines.extend(_release_info_lines(unit))
         if unit.manual_note:
             lines.append(("⚠", unit.manual_note))
         view.evidence_card.set_lines(lines, self.theme)
@@ -853,7 +898,21 @@ class DetailPanel(QWidget):
 
     def _role_label(self, att: dict) -> str:
         from ..domain.models import Attachment
-        return Attachment.ROLE_LABELS.get(att.get("role", "misc"), "其他附件")
+        label = Attachment.ROLE_LABELS.get(att.get("role", "misc"), "其他附件")
+        # Phase 3b 只读细分：封面角色（主封面 · 封底）与歌词语言（外置歌词 · 中文）
+        cover_role_name = str(att.get("cover_role") or "").strip()
+        if cover_role_name and att.get("role") in ("cover", "scans"):
+            from ..scan.attachments import COVER_ROLES
+            role_name = COVER_ROLES.get(cover_role_name, cover_role_name)
+            if role_name != label:
+                label = f"{label} · {role_name}"
+        language = str(att.get("lyrics_language") or "").strip()
+        if language and att.get("role") == "lyrics":
+            label = f"{label} · {language}"
+        variant = str(att.get("lyrics_variant") or "").strip()
+        if variant and att.get("role") == "lyrics":
+            label = f"{label} · {variant}"
+        return label
 
     def _fill_attachment_list(self, unit: Unit) -> None:
         """附件/歌词列表：右侧类型徽章；歌词附编码/待确认提示于 tooltip。

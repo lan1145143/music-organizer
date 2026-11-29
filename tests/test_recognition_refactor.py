@@ -445,13 +445,18 @@ def test_lyrics_level3_title_tag_match(tmp_path):
 
 
 def test_lyrics_match_function_level_and_claim():
+    """无标记歌词的先到先得与 claimed_by（Phase 3b 起按路径序处理）。"""
     infos = [load_lyrics_str("同名.lrc", "[00:01.00]x"),
              load_lyrics_str("同名 (1).lrc", "[ti:曲]\n[00:01.00]x")]
     cands = [TrackCandidate(key="t1", name="同名", title="曲", path="X:/d/同名.flac")]
     bindings = match_lyrics_in_dir(infos, cands)
-    assert bindings[0].candidate is not None and bindings[0].level == 1
-    assert bindings[1].candidate is None
-    assert bindings[1].claimed_by == "同名.lrc", "第二份命中同一曲目 → 标记语言版本场景"
+    by_name = {Path(b.info.path).name: b for b in bindings}
+    # 无标记第一份（路径序在前）先占绑定；第二份命中同曲 → claimed_by
+    assert by_name["同名 (1).lrc"].candidate is not None \
+        and by_name["同名 (1).lrc"].level == 3
+    assert by_name["同名.lrc"].candidate is None
+    assert by_name["同名.lrc"].claimed_by == "同名 (1).lrc", \
+        "无标记第二份命中同一曲目 → 仍转待关联（红线不变）"
 
 
 def load_lyrics_str(name: str, text: str):

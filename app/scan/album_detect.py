@@ -69,7 +69,19 @@ def _dir_of(paths: list[str]) -> dict[str, list[str]]:
 
 
 def _consistent_album(files: list[str], metas: dict[str, AudioMeta]) -> str:
-    values = {metas[f].album.strip() for f in files if f in metas and metas[f].album.strip()}
+    """专辑标签严格全量一致：任一文件缺标签/未读到 → 证据不足，返回空。
+
+    Phase 1 缺陷 #1：旧版把空标签排除出集合，1/N 文件有标签即判"一致"，
+    导致无 CUE 整夹边界误扩大（评审样例已验证）。标签必须 100% 全量
+    一致才可作为专辑证据（与无 CUE 整夹条件③的文档语义对齐）。
+    """
+    values: set[str] = set()
+    for f in files:
+        meta = metas.get(f)
+        tag = meta.album.strip() if meta is not None else ""
+        if not tag:
+            return ""
+        values.add(tag)
     if len(values) == 1:
         return values.pop()
     return ""
@@ -306,6 +318,15 @@ def _merge_multidisc(candidates: list[AlbumCandidate], audio_files: list[str],
             # 上层出现多张不同专辑 → 不扩大边界
             for c in group:
                 c.issues.append("上级目录存在多张专辑，已按最小边界保留，未自动合并")
+            continue
+        artists = {_norm_title(c.album_artist) for c in group if c.album_artist}
+        if len(artists) > 1:
+            # Phase 1 缺陷 #2：专辑名相同但艺术家不同（如两张同名 Greatest Hits）
+            # → 证据冲突，绝不合并，也绝不采用"其中一位艺术家"的归属。
+            # 仅一碟有 PERFORMER（单头 CUE 常态）时不视为冲突，仍可合并。
+            for c in group:
+                c.issues.append("上级目录存在同名但艺术家不同的专辑，"
+                                "已按最小边界保留，未自动合并")
             continue
         # 纯标签多碟（无 CUE）同样合并：tagged FLAC 双碟是最常见的无 CUE 形态，
         # 不合并会落成"专辑"与"专辑 (2)"两个目标。专辑名一致性检查已在上面兜底。

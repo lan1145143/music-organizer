@@ -73,6 +73,13 @@ def evaluate_unit(unit: Unit, policy=None) -> UnitReview:
             review.reminders.append("未识别到专辑名，目标目录将使用“未分类专辑”")
         if unit.status == UnitStatus.INCOMPLETE.value:
             review.reminders.append("CUE 引用文件缺失（可能不完整），仍按整夹自动整理")
+        # Phase 2b 状态拆解：完整程度与发行身份只是提醒，绝不阻断、绝不拆散
+        if getattr(unit, "completeness", "") == "partial":
+            review.reminders.append("专辑不完整（缺被引用曲目）：缺曲是常态，"
+                                    "按现状整体整理，不拆散")
+        if getattr(unit, "edition_state", "") == "pending":
+            review.reminders.append("同名发行待定：与另一份同名专辑证据不足，"
+                                    "已分别保存、绝不合并，可手动指定目标区分")
     elif unit.is_track:
         if not (unit.title or "").strip():
             review.reminders.append("缺少歌曲名，将使用“未命名歌曲”兜底")
@@ -97,6 +104,21 @@ def evaluate_unit(unit: Unit, policy=None) -> UnitReview:
             review.reminders.append("已选为本组保留项")
     if unit.dup_role != "duplicate":
         pass  # 保留项选择接口已移除；重复项全部按普通单元流转
+
+    # Phase 2c 复核门禁（仅证据冲突类，用户裁决的定向红线修订）：
+    # 未解决门禁 → blocker 进"需处理"，用户"确认保留"后解除；决议跨重扫保留
+    gate = getattr(unit, "gate", "")
+    if gate and not getattr(unit, "gate_resolved", False):
+        if gate == "edition_pending":
+            review.blockers.append(
+                "证据冲突待复核：同名发行多份且证据不足（可能是同专辑的不同版本，"
+                "也可能是同名不同专辑），已按分别保存处理——确认保留后可执行")
+        elif gate == "boundary_conflict":
+            review.blockers.append(
+                "证据冲突待复核：上级存在同名但艺术家不同的碟片，已按最小边界拆分、"
+                "各自归属艺术家——确认保留后可执行")
+        else:
+            review.blockers.append("证据冲突待复核：存在未消解的证据冲突，确认后可执行")
 
     review.organizable = not review.blockers
     review.group = GROUP_READY if review.organizable else GROUP_NEEDS

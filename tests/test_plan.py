@@ -116,11 +116,12 @@ def test_target_inside_source_blocked(tmp_path):
 
 
 def test_track_plan_naming_template_a(tmp_path):
+    """Phase 2a：模板 A/B 退役，目标统一为 `年份 - 专辑名`。"""
     track = make_track(tmp_path / "src" / "01 - 歌手 - 曲名.flac")
     plan = PlanBuilder(options(tmp_path)).build([track])
     item = plan.items[0]
     assert item.status == PlanStatus.READY.value
-    assert Path(item.target) == tmp_path / "target" / "专辑歌手" / "专辑" / "03 - 歌手 - 曲名.flac"
+    assert Path(item.target) == tmp_path / "target" / "专辑歌手" / "2024 - 专辑" / "03 - 歌手 - 曲名.flac"
 
 
 def test_track_template_b_and_missing_year(tmp_path):
